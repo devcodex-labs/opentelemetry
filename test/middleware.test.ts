@@ -51,7 +51,8 @@ vi.mock("@opentelemetry/api", () => ({
   SpanStatusCode: { UNSET: 0, OK: 1, ERROR: 2 },
 }));
 
-vi.mock("vextjs", () => ({
+vi.mock("vextjs", async (importOriginal) => ({
+  ...await importOriginal<typeof import("vextjs")>(),
   defineMiddleware: vi.fn((handler: unknown) => handler),
   requestContext: { getStore: mockGetStore },
 }));
@@ -60,6 +61,7 @@ vi.mock("vextjs", () => ({
 
 import { createTracingMiddleware } from "../src/adapters/vextjs.js";
 import type { OtelMetrics, OpenTelemetryPluginOptions } from "../src/adapters/vextjs.js";
+import { HttpError, VextValidationError } from "vextjs";
 
 // ── 测试工具 ──────────────────────────────────────────────────────────────
 
@@ -369,6 +371,32 @@ describe("createTracingMiddleware", () => {
       ).rejects.toThrow("unexpected");
 
       expect(mockSpan.recordException).toHaveBeenCalledWith(err);
+    });
+
+    it.each([
+      [new HttpError(418, "teapot", 12345), 418, true],
+      [new HttpError(404, "missing"), 404, true],
+      [new VextValidationError([], "invalid path", 400), 400, true],
+      [new Error("unexpected"), 500, true],
+      [new HttpError(418, "legacy dev"), 500, false],
+    ])("records the HTTP status for %s as %i", async (error, statusCode, reportTypedErrorStatus) => {
+      const onEnd = vi.fn();
+      const middleware = createTracingMiddleware(
+        createMockMetrics(), { lifecycle: { onEnd } }, reportTypedErrorStatus,
+      );
+      const req = createMockReq();
+
+      await expect(runMiddleware(middleware, req, createMockRes(), async () => {
+        throw error;
+      })).rejects.toBe(error);
+
+      const labels = expect.objectContaining({ "http.status_code": statusCode });
+      expect(mockCounter.add).toHaveBeenCalledExactlyOnceWith(1, labels);
+      expect(mockHistogram.record).toHaveBeenCalledExactlyOnceWith(expect.any(Number), labels);
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith("http.status_code", statusCode);
+      expect(onEnd).toHaveBeenCalledWith(
+        expect.objectContaining({ statusCode }), req, expect.objectContaining({ statusCode, error }),
+      );
     });
 
     it("异常时设置 Span status 为 ERROR（包含错误消息）", async () => {

@@ -143,7 +143,8 @@ export function createFileSpanExporter(exportDir: string) {
             traceId: (ctx as Record<string, unknown> | undefined)?.traceId,
             spanId: (ctx as Record<string, unknown> | undefined)?.spanId,
             traceFlags: (ctx as Record<string, unknown> | undefined)?.traceFlags,
-            parentSpanId: span.parentSpanId,
+            parentSpanId: (span.parentSpanContext as { spanId?: string } | undefined)?.spanId
+              ?? span.parentSpanId,
             name: span.name,
             kind: span.kind,
             startTime: span.startTime,

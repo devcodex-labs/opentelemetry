@@ -782,6 +782,7 @@ fastify.get("/_otel/status", () => getOtelStatus());
 ### `/_otel/status` 说明
 
 - VextJS 适配器当前会自动注册 `GET /_otel/status`，直接返回 `app.otel.getStatus()`。
+- 路由热重载通过 VextJS 的 `routes:ready` 钩子重新注册该端点。旧版 VextJS 或没有路由文件时可能不触发此钩子，此时需要重启 dev 进程恢复状态端点。
 - `statusEndpoint` 选项仅保留作兼容占位，**不支持自定义路径**。
 - 其他框架如需状态接口，请在应用里手动路由到 `getOtelStatus()`。
 
@@ -800,6 +801,9 @@ fastify.get("/_otel/status", () => getOtelStatus());
 | `http.server.response.size`   | `http_server_response_size`   | Histogram (bytes) | `http.method` / `http.status_code`                | `http_method` / `http_status_code`                |
 
 > 额外自定义标签请通过 `metrics.labels` 提供，并保持**低基数**。
+
+在 VextJS 中，这些自定义指标由路由中间件记录。路由处理器返回或抛出的 404 会计入；未匹配到路由的 404 由 HTTP 自动插桩记录在 `http.server.request.duration` 中。
+旧版 VextJS dev 若跨 CJS/ESM 加载路由并将框架异常响应为 500，插件保留旧版异常指标的 500 分类。
 
 ---
 

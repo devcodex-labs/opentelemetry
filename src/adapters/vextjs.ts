@@ -9,7 +9,7 @@
 
 import { trace, metrics as otelMetrics, SpanStatusCode } from "@opentelemetry/api";
 import type { Attributes } from "@opentelemetry/api";
-import { definePlugin, defineMiddleware, requestContext } from "vextjs";
+import { definePlugin, defineMiddleware, HttpError, requestContext, VextValidationError } from "vextjs";
 import type { VextRequest, VextLogger, VextPluginContext } from "vextjs";
 
 import {
@@ -154,7 +154,11 @@ declare module "vextjs" {
 
 // ── 追踪中间件（导出供测试使用）────────────────────────────
 
-export function createTracingMiddleware(metrics: OtelMetrics, options: OpenTelemetryPluginOptions) {
+export function createTracingMiddleware(
+  metrics: OtelMetrics,
+  options: OpenTelemetryPluginOptions,
+  reportTypedErrorStatus = true,
+) {
   const metricsEnabled = options.metrics?.enabled !== false;
   const tracingEnabled = options.tracing?.enabled !== false;
   const serviceName = options.serviceName ?? DEFAULT_SERVICE_NAME;
@@ -357,6 +361,10 @@ export function createTracingMiddleware(metrics: OtelMetrics, options: OpenTelem
     } catch (err) {
       const duration = Math.round(performance.now() - startTime);
       const route = String(req.route ?? req.path);
+      const statusCode = reportTypedErrorStatus
+        && (err instanceof HttpError || err instanceof VextValidationError)
+        ? err.status
+        : 500;
       const endCtx: HttpObservationContext = {
         phase: "end",
         method: req.method,
@@ -368,14 +376,14 @@ export function createTracingMiddleware(metrics: OtelMetrics, options: OpenTelem
         params: normalizeParamsRecord(req.params),
         body: req.body,
         requestSize: requestSize !== undefined && !isNaN(requestSize) ? requestSize : undefined,
-        statusCode: 500,
+        statusCode,
         latencyMs: duration,
       };
 
       if (shouldMetric) {
         const labels = {
           "http.method": req.method,
-          "http.status_code": 500,
+          "http.status_code": statusCode,
           "http.route": route,
           ...resolveLabels(endCtx, req),
         };
@@ -388,7 +396,7 @@ export function createTracingMiddleware(metrics: OtelMetrics, options: OpenTelem
         const captured = resolveCapturedAttributes(endCtx, capture);
         const late = resolveEndAttributes(endCtx, req);
         activeSpan.setAttribute("http.route", route);
-        activeSpan.setAttribute("http.status_code", 500);
+        activeSpan.setAttribute("http.status_code", statusCode);
         if (Object.keys(captured).length > 0 || Object.keys(late).length > 0) {
           activeSpan.setAttributes({
             ...captured,
@@ -407,7 +415,7 @@ export function createTracingMiddleware(metrics: OtelMetrics, options: OpenTelem
 
       invokeLifecycleEnd(endCtx, req, {
         traceId: activeSpan?.spanContext().traceId ?? "",
-        statusCode: 500,
+        statusCode,
         latencyMs: duration,
         error: err,
       });
@@ -619,14 +627,28 @@ export function opentelemetryPlugin(options: OpenTelemetryPluginOptions = {}) {
         bridgeAppLoggerToOtel(app, logger);
       }
 
-      // /_otel/status 状态接口（adapter 层注册，优先于全局中间件执行）
-      (app as unknown as { adapter: { registerRoute(method: string, path: string, handlers: unknown[]): void } })
-        .adapter.registerRoute("GET", "/_otel/status", [
-          defineMiddleware((_req, res) => { res.json(getOtelStatus()); }),
-        ]);
+      const statusPath = "/_otel/status";
+      const statusHandler = defineMiddleware((_req, res) => { res.json(getOtelStatus()); });
+      const registeredAdapters = new WeakSet<VextPluginContext["adapter"]>();
+      const registerStatusRoute = () => {
+        const adapter = app.adapter;
+        if (registeredAdapters.has(adapter)) return;
+        adapter.registerRoute("GET", statusPath, [statusHandler]);
+        registeredAdapters.add(adapter);
+      };
+      registerStatusRoute();
 
-      // 全局追踪中间件
-      app.use(createTracingMiddleware(metrics, options));
+      // During a route reload this hook runs against the replacement adapter.
+      const unsubscribe = app.hooks?.on("routes:ready", ({ routes }) => {
+        if (!routes.some(({ method, path }) => method === "GET" && path === statusPath)) {
+          registerStatusRoute();
+        }
+      });
+      if (unsubscribe) app.onClose(unsubscribe);
+
+      // Legacy dev compiles routes to CJS, but its ESM error handler can see those errors as 500.
+      const legacyDev = process.env.VEXT_DEV_MODE === "1" && !app.hooks;
+      app.use(createTracingMiddleware(metrics, options, !legacyDev));
 
       app.logger.info(`[vextjs-opentelemetry] initialized (service: ${serviceName})`);
     },

@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import type { VextLogger, VextPluginContext } from "vextjs";
+import type { VextHookHandler, VextLogger, VextPluginContext } from "vextjs";
+
+const setupContext = { signal: new AbortController().signal };
 
 // ── Hoisted mock instances（必须在 vi.mock 工厂中引用前创建）────────────────
 
@@ -110,6 +112,7 @@ type MockPluginApp = VextPluginContext & {
   onClose: ReturnType<typeof vi.fn>;
   onReady: ReturnType<typeof vi.fn>;
   setLogger: ReturnType<typeof vi.fn>;
+  hooks: VextPluginContext["hooks"] & { on: ReturnType<typeof vi.fn> };
   adapter: VextPluginContext["adapter"] & {
     registerRoute: ReturnType<typeof vi.fn>;
   };
@@ -144,6 +147,7 @@ function createMockApp(otelConfig?: MockOtelConfig): MockPluginApp {
     use: vi.fn(),
     cache: {},
     fetch: vi.fn(),
+    hooks: { on: vi.fn(() => vi.fn()), has: vi.fn(() => false) },
     adapter: {
       registerRoute: vi.fn(),
     },
@@ -189,7 +193,7 @@ describe("opentelemetryPlugin", () => {
     it("options.enabled: false → 不调用 app.extend 和 app.use", async () => {
       const app = createMockApp();
 
-        await opentelemetryPlugin({ enabled: false }).setup(app);
+        await opentelemetryPlugin({ enabled: false }).setup(app, setupContext);
 
       expect(app.extend).not.toHaveBeenCalled();
       expect(app.use).not.toHaveBeenCalled();
@@ -198,7 +202,7 @@ describe("opentelemetryPlugin", () => {
     it("options.enabled: false → 输出 debug 日志", async () => {
       const app = createMockApp();
 
-        await opentelemetryPlugin({ enabled: false }).setup(app);
+        await opentelemetryPlugin({ enabled: false }).setup(app, setupContext);
 
       expect(app.logger.debug).toHaveBeenCalledWith(
         expect.stringContaining("disabled"),
@@ -208,7 +212,7 @@ describe("opentelemetryPlugin", () => {
     it("config.otel.enabled: false → 不调用 app.extend 和 app.use", async () => {
       const app = createMockApp({ enabled: false });
 
-        await opentelemetryPlugin().setup(app);
+        await opentelemetryPlugin().setup(app, setupContext);
 
       expect(app.extend).not.toHaveBeenCalled();
       expect(app.use).not.toHaveBeenCalled();
@@ -217,7 +221,7 @@ describe("opentelemetryPlugin", () => {
     it("config.otel.enabled: false → 输出 debug 日志", async () => {
       const app = createMockApp({ enabled: false });
 
-        await opentelemetryPlugin().setup(app);
+        await opentelemetryPlugin().setup(app, setupContext);
 
       expect(app.logger.debug).toHaveBeenCalledWith(
         expect.stringContaining("disabled"),
@@ -227,7 +231,7 @@ describe("opentelemetryPlugin", () => {
     it("options.enabled: false 优先于 config.otel.enabled: true", async () => {
       const app = createMockApp({ enabled: true });
 
-        await opentelemetryPlugin({ enabled: false }).setup(app);
+        await opentelemetryPlugin({ enabled: false }).setup(app, setupContext);
 
       expect(app.extend).not.toHaveBeenCalled();
     });
@@ -239,7 +243,7 @@ describe("opentelemetryPlugin", () => {
       });
       const app = createMockApp();
 
-      await opentelemetryPlugin().setup(app);
+      await opentelemetryPlugin().setup(app, setupContext);
 
       expect(mockStartOtelSdk).not.toHaveBeenCalled();
       expect(mockAttachExporterToSdk).not.toHaveBeenCalled();
@@ -254,7 +258,7 @@ describe("opentelemetryPlugin", () => {
       });
       const app = createMockApp();
 
-      await opentelemetryPlugin().setup(app);
+      await opentelemetryPlugin().setup(app, setupContext);
 
       expect(mockStartOtelSdk).not.toHaveBeenCalled();
       expect(mockAttachExporterToSdk).not.toHaveBeenCalled();
@@ -265,7 +269,7 @@ describe("opentelemetryPlugin", () => {
       process.env.OTEL_SDK_DISABLED = "true";
       const app = createMockApp();
 
-      await opentelemetryPlugin({ endpoint: "file" }).setup(app);
+      await opentelemetryPlugin({ endpoint: "file" }).setup(app, setupContext);
 
       expect(mockStartOtelSdk).not.toHaveBeenCalled();
       expect(mockAttachExporterToSdk).not.toHaveBeenCalled();
@@ -276,7 +280,7 @@ describe("opentelemetryPlugin", () => {
       process.env.VEXT_OTEL_PRELOAD = "0";
       const app = createMockApp();
 
-      await opentelemetryPlugin({ endpoint: "file" }).setup(app);
+      await opentelemetryPlugin({ endpoint: "file" }).setup(app, setupContext);
 
       expect(mockStartOtelSdk).toHaveBeenCalledOnce();
       expect(mockAttachExporterToSdk).toHaveBeenCalledWith({
@@ -292,7 +296,7 @@ describe("opentelemetryPlugin", () => {
     it("disabled 模式不调用 trace.getTracer", async () => {
       const app = createMockApp();
 
-        await opentelemetryPlugin({ enabled: false }).setup(app);
+        await opentelemetryPlugin({ enabled: false }).setup(app, setupContext);
 
       expect(mockGetTracer).not.toHaveBeenCalled();
     });
@@ -304,7 +308,7 @@ describe("opentelemetryPlugin", () => {
     it("通过 app.extend('otel', ...) 挂载 tracer / meter / metrics", async () => {
       const app = createMockApp();
 
-        await opentelemetryPlugin().setup(app);
+        await opentelemetryPlugin().setup(app, setupContext);
 
       expect(app.extend).toHaveBeenCalledOnce();
       expect(app.extend).toHaveBeenCalledWith("otel", expect.objectContaining({
@@ -323,7 +327,7 @@ describe("opentelemetryPlugin", () => {
     it("通过 app.adapter.registerRoute() 注册状态接口 + app.use() 注册追踪中间件", async () => {
       const app = createMockApp();
 
-        await opentelemetryPlugin().setup(app);
+        await opentelemetryPlugin().setup(app, setupContext);
 
       // 状态接口通过 adapter.registerRoute 注册
       expect(app.adapter.registerRoute).toHaveBeenCalledOnce();
@@ -339,7 +343,7 @@ describe("opentelemetryPlugin", () => {
     it("输出包含 serviceName 的 info 日志", async () => {
       const app = createMockApp();
 
-        await opentelemetryPlugin({ serviceName: "my-svc" }).setup(app);
+        await opentelemetryPlugin({ serviceName: "my-svc" }).setup(app, setupContext);
 
       expect(app.logger.info).toHaveBeenCalledWith(
         expect.stringContaining("my-svc"),
@@ -350,7 +354,7 @@ describe("opentelemetryPlugin", () => {
       const app = createMockApp();
 
       await expect(
-          opentelemetryPlugin().setup(app),
+          opentelemetryPlugin().setup(app, setupContext),
       ).resolves.toBeUndefined();
     });
 
@@ -361,7 +365,7 @@ describe("opentelemetryPlugin", () => {
       app.adapter.registerRoute.mockImplementation(() => callOrder.push("registerRoute"));
       app.use.mockImplementation(() => callOrder.push("use"));
 
-      await opentelemetryPlugin().setup(app);
+      await opentelemetryPlugin().setup(app, setupContext);
 
       // extend → registerRoute(status) → use(tracing)
       expect(callOrder).toEqual(["extend", "registerRoute", "use"]);
@@ -380,7 +384,7 @@ describe("opentelemetryPlugin", () => {
       });
       const app = createMockApp();
 
-      await opentelemetryPlugin().setup(app);
+      await opentelemetryPlugin().setup(app, setupContext);
 
       expect(mockStartOtelSdk).toHaveBeenCalledWith({
         enabled: true,
@@ -404,7 +408,7 @@ describe("opentelemetryPlugin", () => {
       process.env.VEXT_OTEL_SDK_STARTED = "1";
       const app = createMockApp({ endpoint: "file", protocol: "http" });
 
-      await opentelemetryPlugin().setup(app);
+      await opentelemetryPlugin().setup(app, setupContext);
 
       expect(mockAttachExporterToSdk).toHaveBeenCalledWith({
         endpoint: "file",
@@ -423,7 +427,7 @@ describe("opentelemetryPlugin", () => {
       });
       const app = createMockApp({ enabled: false });
 
-      await opentelemetryPlugin().setup(app);
+      await opentelemetryPlugin().setup(app, setupContext);
 
       expect(mockStartOtelSdk).not.toHaveBeenCalled();
       expect(mockAttachExporterToSdk).not.toHaveBeenCalled();
@@ -436,7 +440,7 @@ describe("opentelemetryPlugin", () => {
     it("创建 http.server.duration 直方图，单位 ms", async () => {
       const app = createMockApp();
 
-        await opentelemetryPlugin().setup(app);
+        await opentelemetryPlugin().setup(app, setupContext);
 
       expect(mockMeter.createHistogram).toHaveBeenCalledWith(
         "http.server.duration",
@@ -450,7 +454,7 @@ describe("opentelemetryPlugin", () => {
     it("创建 http.server.request.total 计数器", async () => {
       const app = createMockApp();
 
-        await opentelemetryPlugin().setup(app);
+        await opentelemetryPlugin().setup(app, setupContext);
 
       expect(mockMeter.createCounter).toHaveBeenCalledWith(
         "http.server.request.total",
@@ -461,7 +465,7 @@ describe("opentelemetryPlugin", () => {
     it("创建 http.server.active_requests UpDownCounter", async () => {
       const app = createMockApp();
 
-      await opentelemetryPlugin().setup(app);
+      await opentelemetryPlugin().setup(app, setupContext);
 
       expect(mockMeter.createUpDownCounter).toHaveBeenCalledWith(
         "http.server.active_requests",
@@ -472,7 +476,7 @@ describe("opentelemetryPlugin", () => {
     it("使用默认 durationBuckets", async () => {
       const app = createMockApp();
 
-      await opentelemetryPlugin().setup(app);
+      await opentelemetryPlugin().setup(app, setupContext);
 
       expect(mockMeter.createHistogram).toHaveBeenCalledWith(
         "http.server.duration",
@@ -492,7 +496,7 @@ describe("opentelemetryPlugin", () => {
 
       await opentelemetryPlugin({
         metrics: { durationBuckets: customBuckets },
-      }).setup(app);
+      }).setup(app, setupContext);
 
       expect(mockMeter.createHistogram).toHaveBeenCalledWith(
         "http.server.duration",
@@ -509,7 +513,7 @@ describe("opentelemetryPlugin", () => {
     it("options.serviceName 优先级最高", async () => {
       const app = createMockApp({ serviceName: "config-service" });
 
-        await opentelemetryPlugin({ serviceName: "options-service" }).setup(app);
+        await opentelemetryPlugin({ serviceName: "options-service" }).setup(app, setupContext);
 
       expect(mockGetTracer).toHaveBeenCalledWith("options-service");
       expect(mockGetMeter).toHaveBeenCalledWith("options-service");
@@ -518,7 +522,7 @@ describe("opentelemetryPlugin", () => {
     it("config.otel.serviceName 作为第二优先级", async () => {
       const app = createMockApp({ serviceName: "config-service" });
 
-        await opentelemetryPlugin().setup(app);
+        await opentelemetryPlugin().setup(app, setupContext);
 
       expect(mockGetTracer).toHaveBeenCalledWith("config-service");
     });
@@ -526,13 +530,34 @@ describe("opentelemetryPlugin", () => {
     it("无任何配置时默认使用 'vext-app'", async () => {
       const app = createMockApp();
 
-        await opentelemetryPlugin().setup(app);
+        await opentelemetryPlugin().setup(app, setupContext);
 
       expect(mockGetTracer).toHaveBeenCalledWith("vext-app");
     });
   });
 
   // ── 场景5: onClose ────────────────────────────────────────────────────────
+
+  it("registers the status route once on each reloaded adapter", async () => {
+    const app = createMockApp();
+    const initialAdapter = app.adapter;
+    await opentelemetryPlugin().setup(app, setupContext);
+    expect(app.hooks.on).toHaveBeenCalledWith("routes:ready", expect.any(Function));
+    const onRoutesReady: VextHookHandler<"routes:ready"> = app.hooks.on.mock.calls[0]![1];
+    await onRoutesReady({ count: 0, routes: [] });
+    expect(initialAdapter.registerRoute).toHaveBeenCalledOnce();
+
+    const registerRoute = vi.fn();
+    app.adapter = { ...initialAdapter, registerRoute };
+    await onRoutesReady({ count: 1, routes: [{ method: "GET", path: "/items/:id" }] });
+    await onRoutesReady({ count: 1, routes: [{ method: "GET", path: "/items/:id" }] });
+    expect(registerRoute).toHaveBeenCalledExactlyOnceWith("GET", "/_otel/status", expect.any(Array));
+
+    const appRegisterRoute = vi.fn();
+    app.adapter = { ...initialAdapter, registerRoute: appRegisterRoute };
+    await onRoutesReady({ count: 1, routes: [{ method: "GET", path: "/_otel/status" }] });
+    expect(appRegisterRoute).not.toHaveBeenCalled();
+  });
 
   describe("onClose", () => {
     it("定义了 onClose 钩子", () => {
@@ -544,7 +569,7 @@ describe("opentelemetryPlugin", () => {
       const app = createMockApp();
       const plugin = opentelemetryPlugin();
 
-        await plugin.setup(app);
+        await plugin.setup(app, setupContext);
       vi.clearAllMocks();
         await plugin.onClose?.(app);
 
@@ -558,7 +583,7 @@ describe("opentelemetryPlugin", () => {
       const app = createMockApp();
       const plugin = opentelemetryPlugin({ enabled: false });
 
-        await plugin.setup(app);
+        await plugin.setup(app, setupContext);
         await expect(plugin.onClose?.(app)).resolves.toBeUndefined();
     });
   });
@@ -577,8 +602,8 @@ describe("opentelemetryPlugin", () => {
       const app1 = createMockApp();
       const app2 = createMockApp();
 
-        await opentelemetryPlugin({ serviceName: "svc-1" }).setup(app1);
-        await opentelemetryPlugin({ serviceName: "svc-2" }).setup(app2);
+        await opentelemetryPlugin({ serviceName: "svc-1" }).setup(app1, setupContext);
+        await opentelemetryPlugin({ serviceName: "svc-2" }).setup(app2, setupContext);
 
       expect(app1.extend).toHaveBeenCalledOnce();
       expect(app2.extend).toHaveBeenCalledOnce();
@@ -600,7 +625,7 @@ describe("opentelemetryPlugin", () => {
 
     it("成功路径：span.end() 自动调用，返回值正确透传", async () => {
       const app = createMockApp();
-      await opentelemetryPlugin().setup(app);
+      await opentelemetryPlugin().setup(app, setupContext);
       const otel = getMountedOtel(app);
 
       const result = await otel.withSpan("test.op", async () => "ok");
@@ -611,7 +636,7 @@ describe("opentelemetryPlugin", () => {
 
     it("异常路径：recordException + setStatus(ERROR) + span.end() + 异常 re-throw", async () => {
       const app = createMockApp();
-      await opentelemetryPlugin().setup(app);
+      await opentelemetryPlugin().setup(app, setupContext);
       const otel = getMountedOtel(app);
 
       const err = new Error("boom");
@@ -631,7 +656,7 @@ describe("opentelemetryPlugin", () => {
 
     it("带 options.attributes：startActiveSpan 以三参数形式被调用", async () => {
       const app = createMockApp();
-      await opentelemetryPlugin().setup(app);
+      await opentelemetryPlugin().setup(app, setupContext);
       const otel = getMountedOtel(app);
 
       await otel.withSpan(
@@ -649,7 +674,7 @@ describe("opentelemetryPlugin", () => {
 
     it("动态属性路径：span 实例正确传入回调，手动 setAttribute 可调用", async () => {
       const app = createMockApp();
-      await opentelemetryPlugin().setup(app);
+      await opentelemetryPlugin().setup(app, setupContext);
       const otel = getMountedOtel(app);
 
       await otel.withSpan("test.op", async (span: import("@opentelemetry/api").Span) => {
