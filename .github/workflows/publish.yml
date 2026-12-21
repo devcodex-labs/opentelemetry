@@ -43,10 +43,13 @@ jobs:
       - name: Test
         run: npm test
 
+      - name: Setup npm for trusted publishing
+        run: |
+          npm install --global npm@11.21.3
+          npm --version
+
       - name: Preview package contents
         run: npm pack --dry-run
 
       - name: Publish to npm
         run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
