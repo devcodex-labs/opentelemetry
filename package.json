@@ -1,6 +1,6 @@
 {
   "name": "@devcodex/opentelemetry",
-  "version": "2.1.19",
+  "version": "2.1.20",
   "description": "Framework-agnostic OpenTelemetry SDK wrapper — zero-config traces, metrics, Span API and multi-framework adapters",
   "type": "module",
   "main": "./dist/index.cjs",

@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | Version      | Date       | Type  | Key Theme                                                                                                                                                          |
 | ------------ | ---------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | [Unreleased] | —          | —     | Pending changes                                                                                                                                                    |
+| [2.1.20]     | 2026-12-21 | Patch | Allow disabling the VextJS diagnostic route independently and filter sensitive attributes and raw errors from its root logger bridge. |
 | [2.1.18]     | 2026-12-21 | Patch | Preserve VextJS HTTP error status in telemetry, restore the status endpoint on route reloads that emit `routes:ready`, and preserve parent span IDs in JSONL. Verify against VextJS 2.2.0. |
 | [2.1.17]     | 2026-08-20 | Patch | 修正 ESM loader hook 测试对 Windows / POSIX 路径的跨平台断言；替代在 Test 阶段失败、未执行 npm publish 的 `v2.1.16` tag                                      |
 | [2.1.16]     | 2026-08-20 | Patch | ESM preload 先注册 OpenTelemetry loader hook，修复 VextJS 纯 ESM 应用的 HTTP 自动插桩缺口；Vext 插件关闭时等待 SDK shutdown；升级 OTel / gRPC 安全依赖并适配日志批处理器的新 options API |
@@ -40,7 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [Detailed Changelog File](./changelogs/v2.1.0.md)
 
-[Unreleased]: https://github.com/devcodex-labs/opentelemetry/compare/v2.1.18...HEAD
+[Unreleased]: https://github.com/devcodex-labs/opentelemetry/compare/v2.1.20...HEAD
+[2.1.20]: https://github.com/devcodex-labs/opentelemetry/compare/v2.1.19...v2.1.20
 [2.1.18]: https://github.com/devcodex-labs/opentelemetry/compare/v2.1.17...v2.1.18
 [2.1.17]: https://github.com/devcodex-labs/opentelemetry/compare/v2.1.16...v2.1.17
 [2.1.16]: https://github.com/devcodex-labs/opentelemetry/compare/v2.1.15...v2.1.16

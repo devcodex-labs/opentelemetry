@@ -305,7 +305,7 @@ export default opentelemetryPlugin({
 | `headers`                                    | setup 阶段 OTLP 请求头                                  | setup    | VextJS 运行时补 header                  | 请求级业务 header 采集              | 混淆“导出请求头”和“业务请求头”                      |
 | `insecure`                                   | gRPC 连接方式（h2c/TLS）                                | setup    | 区分内网 collector 与公网 TLS collector | HTTP 模式                           | 忽略它只对 `protocol: "grpc"` 有意义                |
 | `resourceAttributes`                         | 兼容占位字段；当前 plugin 阶段不会重新写入 SDK Resource | setup    | 仅用于说明兼容语义                      | 依赖它在 plugin 阶段动态改 Resource | 误以为写了就会改变已启动 SDK 的 Resource            |
-| `statusEndpoint`                             | 兼容占位；当前不支持自定义路径                          | setup    | 历史配置过渡说明                        | 新项目自定义路径                    | 误以为可以改默认 `/_otel/status` 路径               |
+| `statusEndpoint`                             | 是否注册 `/_otel/status`，默认 `true`                   | setup    | 保留采集并关闭诊断路由                  | 自定义诊断路径                      | 误以为设为 `false` 会关闭采集                       |
 | `tracing` / `metrics` / `lifecycle` / `logs` | 请求观测配置                                            | request  | VextJS 请求期观测与日志桥接             | SDK 启动参数                        | 把它们和 preload 配置混在一起理解                   |
 
 > `app.config.otel.enabled / serviceName / endpoint / protocol / headers` 会作为 VextJS plugin setup 的运行期 fallback 读取。
@@ -781,10 +781,16 @@ fastify.get("/_otel/status", () => getOtelStatus());
 
 ### `/_otel/status` 说明
 
-- VextJS 适配器当前会自动注册 `GET /_otel/status`，直接返回 `app.otel.getStatus()`。
+- VextJS 适配器默认注册 `GET /_otel/status`，直接返回 `app.otel.getStatus()`。此接口会返回导出目标等部署信息，建议限制外部访问。
 - 路由热重载通过 VextJS 的 `routes:ready` 钩子重新注册该端点。旧版 VextJS 或没有路由文件时可能不触发此钩子，此时需要重启 dev 进程恢复状态端点。
-- `statusEndpoint` 选项仅保留作兼容占位，**不支持自定义路径**。
+- `statusEndpoint: false` 仅关闭诊断路由，包含路由重载时的注册，不影响遥测采集。路径固定。
 - 其他框架如需状态接口，请在应用里手动路由到 `getOtelStatus()`。
+
+### VextJS 应用日志桥接
+
+- 根 logger 的桥接保留级别、显式正文和普通顶层标量属性。直接传入的 Error 仅导出标准异常类别，省略原始 message 与 stack。未提供正文时使用 `Application error`。
+- 桥接省略常见的认证、令牌、口令、Cookie、API key 与异常堆栈字段，字段名按大小写及分隔符变体匹配。VextJS `logger.redactKeys` 和 `logger.redactPaths` 中匹配的顶层字段也会省略。自由文本和其他自定义属性需在调用日志前自行脱敏。第三方 logger 或输出端的脱敏不会自动应用到桥接。
+- 这些规则仅作用于根 logger 的 OTel 桥接。原 logger 仍收到原始参数，child logger 继续走原 logger，显式 `app.otel.logger` 与 SDK 自动插桩维持各自的行为。
 
 ---
 

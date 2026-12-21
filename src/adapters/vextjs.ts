@@ -74,10 +74,9 @@ export interface OpenTelemetryPluginOptions extends HttpOtelOptions<VextRequest>
 
   // ── 状态检查接口 ──────────────────────────────────────────────
   /**
-   * 兼容性占位：当前适配器始终自动注册 `GET /_otel/status`。
-   * 不接受自定义路径，保留此字段仅为避免旧配置误传。
+   * 是否注册 `GET /_otel/status`，默认 true。不影响遥测采集。
    */
-  statusEndpoint?: never;
+  statusEndpoint?: boolean;
 
   // ── 全局开关 ──────────────────────────────────────────────────
   enabled?: boolean;
@@ -427,19 +426,26 @@ export function createTracingMiddleware(
 
 // ── app.logger → OTel bridge 代理 ─────────────────────────────
 
+const sensitiveLogKeys = new Set([
+  "authorization", "proxyauthorization", "cookie", "setcookie",
+  "token", "accesstoken", "refreshtoken", "idtoken", "xauthtoken",
+  "password", "passwd", "secret", "clientsecret", "apikey", "xapikey",
+  "stack", "stacktrace", "errormessage", "errorstack", "exceptionmessage", "exceptionstacktrace",
+]);
+const standardErrorTypes = [
+  AggregateError, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError,
+];
+
 /**
- * 通过 app.setLogger() 将 app.logger 的每个日志方法包装为
- * "先 emit OTel LogRecord，再调用原方法"的代理。
- *
- * 支持 pino 的两种调用约定：
- *   logger.info("message")
- *   logger.info({ key: val }, "message")
- *   logger.error(errorObject, "message")
+ * Emit a filtered OTel record, then forward the original arguments to app.logger.
+ * Supports string, structured object, and Error logger calls.
  */
 function bridgeAppLoggerToOtel(
-  app: Pick<VextPluginContext, "setLogger">,
+  app: Pick<VextPluginContext, "config" | "setLogger">,
   bridge: ReturnType<typeof createOtelLogBridge>,
 ): void {
+  const { redactKeys = [], redactPaths = [] } = app.config.logger ?? {};
+  const redactedFields = new Set([...redactKeys, ...redactPaths]);
   app.setLogger((original) => {
     function makeProxy(level: string) {
       return function (...args: unknown[]): void {
@@ -449,17 +455,18 @@ function bridgeAppLoggerToOtel(
         if (typeof args[0] === "string") {
           msg = args[0];
         } else if (args[0] instanceof Error) {
-          msg = typeof args[1] === "string" ? args[1] : args[0].message;
-          attrs = {
-            "error.type": args[0].name,
-            "error.message": args[0].message,
-            ...(args[0].stack ? { "error.stack": args[0].stack } : {}),
-          };
+          const error = args[0];
+          msg = typeof args[1] === "string" ? args[1] : "Application error";
+          attrs = { "error.type": standardErrorTypes.find((type) => error instanceof type)?.name ?? "Error" };
         } else if (typeof args[0] === "object" && args[0] !== null) {
           msg = typeof args[1] === "string" ? args[1] : "";
           const raw = args[0] as Record<string, unknown>;
-          const filtered: Attributes = {};
-          for (const [k, v] of Object.entries(raw)) {
+          const filtered: Attributes = Object.create(null);
+          for (const k of Object.keys(raw)) {
+            if (redactedFields.has(k) || sensitiveLogKeys.has(k.toLowerCase().replace(/[_. -]/g, ""))) {
+              continue;
+            }
+            const v = raw[k];
             if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
               filtered[k] = v;
             }
@@ -627,24 +634,26 @@ export function opentelemetryPlugin(options: OpenTelemetryPluginOptions = {}) {
         bridgeAppLoggerToOtel(app, logger);
       }
 
-      const statusPath = "/_otel/status";
-      const statusHandler = defineMiddleware((_req, res) => { res.json(getOtelStatus()); });
-      const registeredAdapters = new WeakSet<VextPluginContext["adapter"]>();
-      const registerStatusRoute = () => {
-        const adapter = app.adapter;
-        if (registeredAdapters.has(adapter)) return;
-        adapter.registerRoute("GET", statusPath, [statusHandler]);
-        registeredAdapters.add(adapter);
-      };
-      registerStatusRoute();
+      if (options.statusEndpoint !== false) {
+        const statusPath = "/_otel/status";
+        const statusHandler = defineMiddleware((_req, res) => { res.json(getOtelStatus()); });
+        const registeredAdapters = new WeakSet<VextPluginContext["adapter"]>();
+        const registerStatusRoute = () => {
+          const adapter = app.adapter;
+          if (registeredAdapters.has(adapter)) return;
+          adapter.registerRoute("GET", statusPath, [statusHandler]);
+          registeredAdapters.add(adapter);
+        };
+        registerStatusRoute();
 
-      // During a route reload this hook runs against the replacement adapter.
-      const unsubscribe = app.hooks?.on("routes:ready", ({ routes }) => {
-        if (!routes.some(({ method, path }) => method === "GET" && path === statusPath)) {
-          registerStatusRoute();
-        }
-      });
-      if (unsubscribe) app.onClose(unsubscribe);
+        // During a route reload this hook runs against the replacement adapter.
+        const unsubscribe = app.hooks?.on("routes:ready", ({ routes }) => {
+          if (!routes.some(({ method, path }) => method === "GET" && path === statusPath)) {
+            registerStatusRoute();
+          }
+        });
+        if (unsubscribe) app.onClose(unsubscribe);
+      }
 
       // Legacy dev compiles routes to CJS, but its ESM error handler can see those errors as 500.
       const legacyDev = process.env.VEXT_DEV_MODE === "1" && !app.hooks;

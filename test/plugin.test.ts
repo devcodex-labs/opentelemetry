@@ -118,7 +118,10 @@ type MockPluginApp = VextPluginContext & {
   };
 };
 
-function createMockApp(otelConfig?: MockOtelConfig): MockPluginApp {
+function createMockApp(
+  otelConfig?: MockOtelConfig,
+  loggerConfig?: VextPluginContext["config"]["logger"],
+): MockPluginApp {
   const logger = {
     debug: vi.fn(),
     info: vi.fn(),
@@ -133,6 +136,7 @@ function createMockApp(otelConfig?: MockOtelConfig): MockPluginApp {
     throw: vi.fn(),
     config: {
       otel: otelConfig,
+      logger: loggerConfig,
     },
     services: {},
     extend: vi.fn(),
@@ -557,6 +561,55 @@ describe("opentelemetryPlugin", () => {
     app.adapter = { ...initialAdapter, registerRoute: appRegisterRoute };
     await onRoutesReady({ count: 1, routes: [{ method: "GET", path: "/_otel/status" }] });
     expect(appRegisterRoute).not.toHaveBeenCalled();
+  });
+
+  it("disables both status registration paths without disabling telemetry", async () => {
+    const app = createMockApp();
+    await opentelemetryPlugin({ statusEndpoint: false, endpoint: "file" }).setup(app, setupContext);
+    expect(app.adapter.registerRoute).not.toHaveBeenCalled();
+    expect(app.hooks.on).not.toHaveBeenCalledWith("routes:ready", expect.any(Function));
+    expect(mockAttachExporterToSdk).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "file" }));
+    expect(app.use).toHaveBeenCalledTimes(1);
+    expect(app.setLogger).toHaveBeenCalledTimes(1);
+    expect(getMountedOtel(app).logger.emit).toBeTypeOf("function");
+  });
+
+  it("registers the same status route with an explicit true option", async () => {
+    const app = createMockApp();
+    await opentelemetryPlugin({ statusEndpoint: true }).setup(app, setupContext);
+    expect(app.adapter.registerRoute).toHaveBeenCalledExactlyOnceWith("GET", "/_otel/status", expect.any(Array));
+    expect(app.hooks.on).toHaveBeenCalledWith("routes:ready", expect.any(Function));
+  });
+
+  it("filters root logger arguments before export while forwarding the originals", async () => {
+    const app = createMockApp(undefined, {
+      redactKeys: ["identity"],
+      redactPaths: ["custom"],
+      redactValue: "hidden",
+    });
+    await opentelemetryPlugin({ endpoint: "file" }).setup(app, setupContext);
+    const emit = vi.spyOn(getMountedOtel(app).logger, "emit");
+    const wrap = app.setLogger.mock.calls[0]![0] as Parameters<VextPluginContext["setLogger"]>[0];
+    const original = app.logger as Parameters<typeof wrap>[0];
+    const logger = wrap(original);
+    const fields = {
+      Token: "synthetic", PASSWORD: "synthetic", "Proxy-Authorization": "synthetic",
+      identity: "synthetic", custom: "synthetic", attempt: 1, reporter: "worker",
+    };
+    const error = new TypeError("unfiltered diagnostic");
+    error.name = "custom name";
+    logger.info?.(fields, "safe structured message");
+    logger.error?.(error, "safe error");
+    logger.error?.(error);
+
+    expect(emit.mock.calls).toEqual([
+      ["info", "safe structured message", { attempt: 1, reporter: "worker" }],
+      ["error", "safe error", { "error.type": "TypeError" }],
+      ["error", "Application error", { "error.type": "TypeError" }],
+    ]);
+    expect(original.info).toHaveBeenLastCalledWith(fields, "safe structured message");
+    expect(original.error).toHaveBeenNthCalledWith(1, error, "safe error");
+    expect(original.error).toHaveBeenNthCalledWith(2, error);
   });
 
   describe("onClose", () => {
