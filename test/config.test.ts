@@ -38,6 +38,18 @@ afterEach(() => {
 });
 
 describe("resolveOtelConfig", () => {
+  it("rejects an unsupported environment protocol unless a higher source selects a valid protocol", () => {
+    process.env.OTEL_EXPORTER_OTLP_PROTOCOL = "unsupported";
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
+
+    expect(resolveOtelConfig({})).toMatchObject({ endpoint: "none", invalidTarget: true });
+    expect(resolveOtelConfig({}, { protocol: "http" })).toMatchObject({
+      endpoint: "http://127.0.0.1:4318",
+      protocol: "http",
+      invalidTarget: false,
+    });
+  });
+
   it("无显式 serviceName 时优先回退到消费应用 package.json 的 name", () => {
     const dir = withTempPackageJson({ name: "admin" });
 
@@ -81,7 +93,7 @@ describe("resolveOtelConfig", () => {
 
     try {
       const config = resolveOtelConfig();
-      expect(config).toEqual({
+      expect(config).toMatchObject({
         enabled: false,
         preloadSdk: true,
         serviceName: "package-service",

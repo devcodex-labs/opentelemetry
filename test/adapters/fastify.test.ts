@@ -90,15 +90,46 @@ describe("createFastifyPlugin", () => {
     );
   });
 
-  it("路由抛出异常时通过 onError hook 记录", async () => {
+  it("onError 和 onResponse 共同触发时只收口一次", async () => {
     const fastify = await buildApp();
     fastify.get("/boom", async () => {
       throw new Error("test error");
     });
     const res = await fastify.inject({ method: "GET", url: "/boom" });
     expect(res.statusCode).toBe(500);
-    // onError hook 触发 recordException
-    expect(mockSpan.recordException).toHaveBeenCalled();
+    // 在响应完成时记录 onError 保存的异常。
+    expect(mockSpan.recordException).toHaveBeenCalledOnce();
+    expect(mockCounter.add).toHaveBeenCalledExactlyOnceWith(1, expect.objectContaining({
+      "http.status_code": 500, "http.route": "/boom",
+    }));
+    expect(mockUpDownCounter.add.mock.calls.map(([delta]) => delta)).toEqual([1, -1]);
+    await fastify.close();
+  });
+
+  it("以错误处理器发送的最终状态码收口", async () => {
+    const onEnd = vi.fn();
+    const fastify = await buildApp({ lifecycle: { onEnd } });
+    const error = new Error("fixture");
+    fastify.setErrorHandler((_error, _req, reply) => {
+      reply.code(422).send({ ok: false });
+    });
+    fastify.get("/custom", async () => { throw error; });
+    try {
+      const response = await fastify.inject("/custom");
+      expect(response.statusCode).toBe(422);
+      expect(response.json()).toEqual({ ok: false });
+      expect(mockCounter.add).toHaveBeenCalledExactlyOnceWith(1, expect.objectContaining({
+        "http.status_code": 422, "http.route": "/custom",
+      }));
+      expect(mockUpDownCounter.add.mock.calls.map(([delta]) => delta)).toEqual([1, -1]);
+      expect(mockSpan.recordException).toHaveBeenCalledOnce();
+      expect(onEnd).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ statusCode: 422 }), expect.anything(),
+        expect.objectContaining({ statusCode: 422, error }),
+      );
+    } finally {
+      await fastify.close();
+    }
   });
 
   it("路由抛出异常时 spanNameResolver 也会使用路由模板重命名", async () => {

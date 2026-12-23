@@ -150,8 +150,7 @@ describe("buildCoreHandlers lifecycle.onEnd 钩子", () => {
 
         expect(() => handlers.onRequestEnd(state, makeCtx({ phase: "end" }), 200, undefined)).not.toThrow();
         expect(warnSpy).toHaveBeenCalledWith(
-            expect.stringContaining("[vextjs-opentelemetry]"),
-            expect.stringContaining("callback-err"),
+            expect.stringContaining("[vextjs-opentelemetry] telemetry callback failed: lifecycle.onEnd"),
         );
         warnSpy.mockRestore();
     });
@@ -205,8 +204,7 @@ describe("buildCoreHandlers lifecycle.onEnd 钩子", () => {
             handlers.onRequestError(state, makeCtx({ phase: "end" }), new Error("req-error"), undefined),
         ).not.toThrow();
         expect(warnSpy).toHaveBeenCalledWith(
-            expect.stringContaining("[vextjs-opentelemetry]"),
-            expect.stringContaining("err-in-callback"),
+            expect.stringContaining("[vextjs-opentelemetry] telemetry callback failed: lifecycle.onEnd"),
         );
         warnSpy.mockRestore();
     });

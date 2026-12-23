@@ -123,7 +123,7 @@ export interface RequestCaptureOptions<TRaw = unknown> {
 export interface RequestLifecycleInfo {
   /** 十六进制 Trace ID（32 位小写），无活跃 Span 时为空字符串 */
   traceId: string;
-  /** HTTP 响应状态码；异常路径固定为 500 */
+  /** 框架可提供时使用最终响应状态码。部分适配器以 499 表示发送响应头前断连。 */
   statusCode: number;
   /** 请求耗时（毫秒整数，performance.now() 精度） */
   latencyMs: number;
@@ -132,9 +132,9 @@ export interface RequestLifecycleInfo {
 }
 
 export interface RequestLifecycleHooks<TRaw = unknown> {
-  /** 请求开始阶段生命周期回调（非 attributes 副作用入口） */
+  /** 请求开始时的副作用回调。业务流程继续执行，回调抛错和异步拒绝由本包处理。 */
   onStart?: (ctx: HttpObservationContext, raw: TRaw) => void;
-  /** 请求结束阶段生命周期回调（非 attributes 副作用入口） */
+  /** 请求收口时的副作用回调。业务流程继续执行，回调抛错和异步拒绝由本包处理。 */
   onEnd?: (ctx: HttpObservationContext, raw: TRaw, info: RequestLifecycleInfo) => void;
 }
 
@@ -223,6 +223,8 @@ export interface OtelConfig {
   headers?: Record<string, string>;
   sampling: { ratio: number };
   metricIntervalMs: number;
+  resourceAttributes?: Record<string, string | number | boolean>;
+  insecure?: boolean;
 }
 
 // ── OTel 状态 ─────────────────────────────────────────────────

@@ -481,7 +481,7 @@ describe("buildCoreHandlers", () => {
       vi.clearAllMocks();
       const err = new Error("boom");
       handlers.onRequestError(state, makeCtx({ phase: "end" }), err, undefined);
-      expect(mockSpan.recordException).toHaveBeenCalledWith(err);
+      expect(mockSpan.recordException).toHaveBeenCalledWith({ name: "Error" });
       expect(mockSpan.setStatus).toHaveBeenCalledWith(
         expect.objectContaining({ code: 2 }),
       );

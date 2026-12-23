@@ -145,3 +145,8 @@ export function getDeferredState(): DeferredState {
   }
   return g[DEFERRED_STATE_KEY]!;
 }
+
+export function releaseDeferredState(state: DeferredState): void {
+  const global = globalThis as Record<symbol, DeferredState | undefined>;
+  if (global[DEFERRED_STATE_KEY] === state) delete global[DEFERRED_STATE_KEY];
+}

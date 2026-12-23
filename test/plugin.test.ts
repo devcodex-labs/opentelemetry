@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { resourceFromAttributes } from "@opentelemetry/resources";
 import type { VextHookHandler, VextLogger, VextPluginContext } from "vextjs";
 
 const setupContext = { signal: new AbortController().signal };
@@ -49,14 +50,23 @@ const {
     mockSpan: span,
     mockAttachExporterToSdk: vi.fn(() => Promise.resolve()),
     mockResolvePackageOtelConfig: vi.fn(() => ({})),
-    mockStartOtelSdk: vi.fn(() => Promise.resolve()),
+    mockStartOtelSdk: vi.fn(async () => {
+      const { sdkRuntime } = await import("../src/core/sdk-runtime.js");
+      sdkRuntime().started = true;
+      sdkRuntime().status = {
+        sdk: "initialized", exportMode: "file", exportTarget: "fixture", serviceName: "vext-app",
+        samplingRatio: 1, protocol: "http", autoInstrumentation: true,
+      };
+      return true;
+    }),
     mockShutdownOtelSdk: vi.fn(() => Promise.resolve()),
   };
 });
 
 // ── 模块 Mock ──────────────────────────────────────────────────────────────
 
-vi.mock("@opentelemetry/api", () => ({
+vi.mock("@opentelemetry/api", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@opentelemetry/api")>(),
   trace: { getTracer: mockGetTracer },
   metrics: { getMeter: mockGetMeter },
   SpanStatusCode: { UNSET: 0, OK: 1, ERROR: 2 },
@@ -68,7 +78,8 @@ vi.mock("vextjs", () => ({
   requestContext: { getStore: vi.fn(() => null) },
 }));
 
-vi.mock("../src/core/config.js", () => ({
+vi.mock("../src/core/config.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/core/config.js")>(),
   resolvePackageOtelConfig: mockResolvePackageOtelConfig,
 }));
 
@@ -83,6 +94,7 @@ vi.mock("../src/core/sdk-start.js", () => ({
 
 // ── 被测模块（在 mock 声明之后 import）────────────────────────────────────
 
+import { sdkRuntime } from "../src/core/sdk-runtime.js";
 import { opentelemetryPlugin } from "../src/adapters/vextjs.js";
 import type { OtelAppExtension } from "../src/core/types.js";
 // ── 测试工具 ──────────────────────────────────────────────────────────────
@@ -158,6 +170,12 @@ function createMockApp(
   } as unknown as MockPluginApp;
 }
 
+async function routesReady(app: MockPluginApp): Promise<void> {
+  const handler = app.hooks.on.mock.calls.find(([name]) => name === "routes:ready")?.[1] as
+    VextHookHandler<"routes:ready"> | undefined;
+  await handler?.({ count: 0, routes: [] });
+}
+
 function getMountedOtel(app: MockPluginApp): OtelAppExtension {
   return app.extend.mock.calls[0][1] as OtelAppExtension;
 }
@@ -172,6 +190,7 @@ describe("opentelemetryPlugin", () => {
     delete process.env.VEXT_OTEL_DISABLED;
     delete process.env.VEXT_OTEL_PRELOAD;
     delete process.env.VEXT_OTEL_SDK_STARTED;
+    delete (globalThis as Record<symbol, unknown>)[Symbol.for("vextjs-opentelemetry.v1.sdk-runtime")];
   });
 
   afterEach(() => {
@@ -287,13 +306,7 @@ describe("opentelemetryPlugin", () => {
       await opentelemetryPlugin({ endpoint: "file" }).setup(app, setupContext);
 
       expect(mockStartOtelSdk).toHaveBeenCalledOnce();
-      expect(mockAttachExporterToSdk).toHaveBeenCalledWith({
-        endpoint: "file",
-        protocol: "http",
-        headers: undefined,
-        insecure: undefined,
-        serviceName: "vext-app",
-      });
+      expect(mockAttachExporterToSdk).not.toHaveBeenCalled();
       expect(app.extend).toHaveBeenCalledOnce();
     });
 
@@ -333,6 +346,8 @@ describe("opentelemetryPlugin", () => {
 
         await opentelemetryPlugin().setup(app, setupContext);
 
+      expect(app.adapter.registerRoute).not.toHaveBeenCalled();
+      await routesReady(app);
       // 状态接口通过 adapter.registerRoute 注册
       expect(app.adapter.registerRoute).toHaveBeenCalledOnce();
       expect(app.adapter.registerRoute).toHaveBeenCalledWith(
@@ -362,7 +377,7 @@ describe("opentelemetryPlugin", () => {
       ).resolves.toBeUndefined();
     });
 
-    it("先挂载 app.otel 再注册路由和中间件（extend → registerRoute → use）", async () => {
+    it("starts middleware after mounting app.otel and waits for routes before registering status", async () => {
       const app = createMockApp();
       const callOrder: string[] = [];
       app.extend.mockImplementation(() => callOrder.push("extend"));
@@ -371,13 +386,13 @@ describe("opentelemetryPlugin", () => {
 
       await opentelemetryPlugin().setup(app, setupContext);
 
-      // extend → registerRoute(status) → use(tracing)
-      expect(callOrder).toEqual(["extend", "registerRoute", "use"]);
+      await routesReady(app);
+      expect(callOrder).toEqual(["extend", "use", "registerRoute"]);
     });
   });
 
   describe("SDK exporter 启动", () => {
-    it("package endpoint fallback 在 SDK 未启动时先启动 SDK 再 attach exporter", async () => {
+    it("package endpoint fallback is committed at SDK startup", async () => {
       mockResolvePackageOtelConfig.mockReturnValue({
         serviceName: "package-service",
         endpoint: "file",
@@ -390,37 +405,25 @@ describe("opentelemetryPlugin", () => {
 
       await opentelemetryPlugin().setup(app, setupContext);
 
-      expect(mockStartOtelSdk).toHaveBeenCalledWith({
-        enabled: true,
+      expect(mockStartOtelSdk).toHaveBeenCalledWith(expect.objectContaining({
         serviceName: "package-service",
-        endpoint: "none",
-        protocol: "http",
-        headers: undefined,
-        sampling: { ratio: 0.5 },
-        metricIntervalMs: 5000,
-      });
-      expect(mockAttachExporterToSdk).toHaveBeenCalledWith({
         endpoint: "file",
         protocol: "http",
         headers: { authorization: "Bearer package" },
-        insecure: undefined,
-        serviceName: "package-service",
-      });
+        sampling: { ratio: 0.5 },
+        metricIntervalMs: 5000,
+      }), expect.objectContaining({ owner: app, useSdkSampler: false }));
+      expect(mockAttachExporterToSdk).not.toHaveBeenCalled();
     });
 
     it("SDK 已启动时只追加 exporter", async () => {
-      process.env.VEXT_OTEL_SDK_STARTED = "1";
+      sdkRuntime().started = true;
+      sdkRuntime().deferred = true;
       const app = createMockApp({ endpoint: "file", protocol: "http" });
 
       await opentelemetryPlugin().setup(app, setupContext);
 
-      expect(mockAttachExporterToSdk).toHaveBeenCalledWith({
-        endpoint: "file",
-        protocol: "http",
-        headers: undefined,
-        insecure: undefined,
-        serviceName: "vext-app",
-      });
+      expect(mockAttachExporterToSdk).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "file", serviceName: "vext-app" }));
       expect(mockStartOtelSdk).not.toHaveBeenCalled();
     });
 
@@ -563,12 +566,29 @@ describe("opentelemetryPlugin", () => {
     expect(appRegisterRoute).not.toHaveBeenCalled();
   });
 
+  it("falls back before listen when an app has no route files and removes both hooks", async () => {
+    const app = createMockApp();
+    const remove = vi.fn();
+    app.hooks.on.mockReturnValue(remove);
+    await opentelemetryPlugin().setup(app, setupContext);
+    const beforeListen = app.hooks.on.mock.calls.find(([name]) => name === "server:beforeListen")?.[1];
+    beforeListen();
+    beforeListen();
+    expect(app.adapter.registerRoute).toHaveBeenCalledOnce();
+    app.onClose.mock.calls[0][0]();
+    expect(remove).toHaveBeenCalledTimes(2);
+    const handler = app.adapter.registerRoute.mock.calls[0][2][0];
+    const json = vi.fn();
+    await handler({}, { json });
+    expect(json).toHaveBeenCalledWith({ message: "Not Found" }, 404);
+  });
+
   it("disables both status registration paths without disabling telemetry", async () => {
     const app = createMockApp();
     await opentelemetryPlugin({ statusEndpoint: false, endpoint: "file" }).setup(app, setupContext);
     expect(app.adapter.registerRoute).not.toHaveBeenCalled();
     expect(app.hooks.on).not.toHaveBeenCalledWith("routes:ready", expect.any(Function));
-    expect(mockAttachExporterToSdk).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "file" }));
+    expect(mockStartOtelSdk).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "file" }), expect.any(Object));
     expect(app.use).toHaveBeenCalledTimes(1);
     expect(app.setLogger).toHaveBeenCalledTimes(1);
     expect(getMountedOtel(app).logger.emit).toBeTypeOf("function");
@@ -577,6 +597,7 @@ describe("opentelemetryPlugin", () => {
   it("registers the same status route with an explicit true option", async () => {
     const app = createMockApp();
     await opentelemetryPlugin({ statusEndpoint: true }).setup(app, setupContext);
+    await routesReady(app);
     expect(app.adapter.registerRoute).toHaveBeenCalledExactlyOnceWith("GET", "/_otel/status", expect.any(Array));
     expect(app.hooks.on).toHaveBeenCalledWith("routes:ready", expect.any(Function));
   });
@@ -613,31 +634,54 @@ describe("opentelemetryPlugin", () => {
   });
 
   describe("onClose", () => {
-    it("定义了 onClose 钩子", () => {
-      const plugin = opentelemetryPlugin();
-      expect(plugin.onClose).toBeDefined();
+    it.each([true, false])("only hands off a conflicting SDK with pending Vext preload cleanup (%s)", async (preloaded) => {
+      const detachSignals = vi.fn();
+      const shutdown = vi.fn(async () => {});
+      const owner = preloaded ? undefined : createMockApp();
+      Object.assign(sdkRuntime(), {
+        started: true, owner, shutdown,
+        detachPreloadSignals: preloaded ? detachSignals : undefined,
+        status: { serviceName: "original" },
+        settings: { resource: resourceFromAttributes({ "service.name": "original" }) },
+      });
+      const app = createMockApp({ serviceName: "conflicting" });
+      const otherApp = createMockApp({ serviceName: "another-conflict" });
+      const plugin = opentelemetryPlugin({ statusEndpoint: false });
+      await plugin.setup(app, setupContext);
+      await plugin.setup(app, setupContext);
+      await plugin.setup(otherApp, setupContext);
+
+      expect(app.logger.warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("conflicts with the active SDK"));
+      expect(app.extend).not.toHaveBeenCalled();
+      expect(app.use).not.toHaveBeenCalled();
+      expect(app.setLogger).not.toHaveBeenCalled();
+      expect(mockStartOtelSdk).not.toHaveBeenCalled();
+      expect(mockAttachExporterToSdk).not.toHaveBeenCalled();
+      expect(otherApp.onClose).not.toHaveBeenCalled();
+      expect(sdkRuntime().owner).toBe(owner);
+      expect(shutdown).not.toHaveBeenCalled();
+      expect(app.onClose).toHaveBeenCalledTimes(preloaded ? 1 : 0);
+      expect(detachSignals).toHaveBeenCalledTimes(preloaded ? 1 : 0);
+      if (preloaded) {
+        const [close] = app.onClose.mock.calls[0];
+        await Promise.all([close(), close()]);
+        expect(shutdown).toHaveBeenCalledOnce();
+      }
     });
 
-    it("onClose 输出 flushing 日志", async () => {
+    it("registers shutdown only when setup takes ownership", async () => {
       const app = createMockApp();
-      const plugin = opentelemetryPlugin();
-
-        await plugin.setup(app, setupContext);
-      vi.clearAllMocks();
-        await plugin.onClose?.(app);
-
-      expect(app.logger.info).toHaveBeenCalledWith(
-        expect.stringContaining("flushing"),
-      );
-      expect(mockShutdownOtelSdk).toHaveBeenCalledTimes(1);
+      await opentelemetryPlugin({ endpoint: "file", statusEndpoint: false }).setup(app, setupContext);
+      expect(app.onClose).toHaveBeenCalledExactlyOnceWith(mockShutdownOtelSdk);
+      await app.onClose.mock.calls[0][0]();
+      expect(mockShutdownOtelSdk).toHaveBeenCalledOnce();
     });
 
-    it("onClose 在 disabled 模式下不抛错", async () => {
+    it("does not register cleanup for disabled setup", async () => {
       const app = createMockApp();
-      const plugin = opentelemetryPlugin({ enabled: false });
-
-        await plugin.setup(app, setupContext);
-        await expect(plugin.onClose?.(app)).resolves.toBeUndefined();
+      await opentelemetryPlugin({ enabled: false, endpoint: "file" }).setup(app, setupContext);
+      expect(app.onClose).not.toHaveBeenCalled();
+      expect(mockShutdownOtelSdk).not.toHaveBeenCalled();
     });
   });
 

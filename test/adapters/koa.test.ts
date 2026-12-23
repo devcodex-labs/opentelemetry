@@ -39,7 +39,8 @@ const {
   };
 });
 
-vi.mock("@opentelemetry/api", () => ({
+vi.mock("@opentelemetry/api", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@opentelemetry/api")>(),
   trace: { getActiveSpan: mockGetActiveSpan },
   metrics: { getMeter: mockGetMeter },
   SpanStatusCode: { UNSET: 0, OK: 1, ERROR: 2 },
@@ -112,7 +113,7 @@ describe("createKoaMiddleware", () => {
     (mockNext as ReturnType<typeof vi.fn>).mockRejectedValueOnce(err);
     const mw = createKoaMiddleware();
     await expect(mw(makeCtx(), mockNext)).rejects.toThrow("route error");
-    expect(mockSpan.recordException).toHaveBeenCalledWith(err);
+    expect(mockSpan.recordException).toHaveBeenCalledWith({ name: "Error" });
   });
 
   it("next() 抛出异常时使用 ctx.routerPath 作为路由模板", async () => {

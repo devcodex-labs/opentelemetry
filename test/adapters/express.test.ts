@@ -118,7 +118,7 @@ describe("createExpressMiddleware", () => {
     vi.clearAllMocks();
     const err = new Error("network");
     res.emit("error", err);
-    expect(mockSpan.recordException).toHaveBeenCalledWith(err);
+    expect(mockSpan.recordException).toHaveBeenCalledWith({ name: "Error" });
   });
 
   it("res.error 时也读取 req.route.path（路由模板）", () => {

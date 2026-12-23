@@ -13,12 +13,17 @@
 //   import { defineEggMiddleware } from "@devcodex/opentelemetry/egg";
 //   export default defineEggMiddleware({ serviceName: "user" });
 
-import { trace, SpanKind } from "@opentelemetry/api";
+import { context, propagation, trace, SpanKind } from "@opentelemetry/api";
 import type { Middleware, Context, Next } from "koa";
 import { createRequire } from "node:module";
+import { createSignalExporters } from "../core/otlp-exporters.js";
+import { DeferredSpanProcessor } from "../core/deferred.js";
+import { captureProviderCleanup, hasExternalTelemetry, registerSdkShutdown, resolveSdkResourceDetectors, sdkRuntime } from "../core/sdk-runtime.js";
+import { isOtelSdkDisabled, isVextTruthy } from "../core/preload-gate.js";
+import { sdkSamplerRatio } from "../core/config.js";
 
 import { withSpan } from "../core/span.js";
-import { buildCoreHandlers, normalizeParamsRecord, normalizeQueryRecord } from "../core/http-core.js";
+import { buildCoreHandlers, normalizeParamsRecord, normalizeQueryRecord, observeSafely } from "../core/http-core.js";
 import type { HttpOtelOptions, HttpObservationContext } from "../core/types.js";
 
 export type { HttpObservationContext, HttpOtelOptions };
@@ -130,32 +135,30 @@ export function createKoaMiddleware(options: HttpOtelOptions<Context> = {}): Mid
         // 适用场景：Egg.js / Koa 手动 SDK 初始化（--require CJS 文件），
         // 未注册 @opentelemetry/instrumentation-http。
         const tracer = trace.getTracer(serviceName);
-        const initialName = spanResolver
-            ? spanResolver(observationCtx, ctx)
-            : `${ctx.method} ${ctx.path}`;
+        const initialName = observeSafely(() => spanResolver?.(observationCtx, ctx))
+            ?? `${ctx.method} ${ctx.path}`;
+        const parent = propagation.extract(context.active(), ctx.headers);
 
         return tracer.startActiveSpan(
             initialName,
             { kind: SpanKind.SERVER },
+            parent,
             async (span) => {
-                const state = handlers.onRequestStart(observationCtx, ctx);
                 try {
-                    await next();
-
-                    const finalCtx = buildFinalContext(observedCtx, observationCtx, ctx);
-                    const routerPath = finalCtx.route ?? ctx.path;
-                    // 路由匹配完成后，用正确的路由模板更新 span 名
-                    const finalName = spanResolver
-                        ? spanResolver(finalCtx, ctx)
-                        : `${ctx.method} ${routerPath}`;
-                    if (finalName !== initialName) {
-                        span.updateName(finalName);
+                    const state = handlers.onRequestStart(observationCtx, ctx);
+                    try {
+                        await next();
+                    } catch (error) {
+                        observeSafely(() => handlers.onRequestError(state, buildFinalContext(observedCtx, observationCtx, ctx), error, ctx));
+                        throw error;
                     }
-                    handlers.onRequestEnd(state, finalCtx, ctx.status ?? 200, ctx);
-                } catch (err) {
-                    const finalCtx = buildFinalContext(observedCtx, observationCtx, ctx);
-                    handlers.onRequestError(state, finalCtx, err, ctx);
-                    throw err;
+                    observeSafely(() => {
+                        const finalCtx = buildFinalContext(observedCtx, observationCtx, ctx);
+                        if (!spanResolver) span.updateName(`${ctx.method} ${finalCtx.route ?? ctx.path}`);
+                        handlers.onRequestEnd(state, finalCtx, ctx.status ?? 200, ctx);
+                    });
+                } finally {
+                    observeSafely(() => span.end());
                 }
             },
         );
@@ -174,7 +177,7 @@ export function createKoaMiddleware(options: HttpOtelOptions<Context> = {}): Mid
 //   const { HttpInstrumentation } = require('@opentelemetry/instrumentation-http');
 //   initOtel({
 //     serviceName: 'my-app',
-//     endpoint: process.env.OTEL_COLLECTOR_ENDPOINT || '47.89.182.109:32767',
+//     endpoint: process.env.OTEL_COLLECTOR_ENDPOINT ?? 'none',
 //     instrumentations: [new HttpInstrumentation(), ...],
 //   });
 
@@ -190,6 +193,8 @@ export interface InitOtelOptions {
    *   - "none" / 不传        → 不上报
    */
   endpoint?: string;
+  protocol?: "http" | "grpc";
+  insecure?: boolean;
   /** OTLP 请求头 */
   headers?: Record<string, string>;
   /** 自定义 instrumentation 列表（HTTP/DB/Redis 等自动追踪） */
@@ -205,161 +210,83 @@ export interface InitOtelOptions {
  * 适合 Egg.js / Koa 的 otel-init.cjs，通过 --require 预加载。
  */
 export function initOtel(options: InitOtelOptions): void {
+  const runtime = sdkRuntime();
+  if (runtime.started || runtime.startPromise || runtime.shutdownPromise || hasExternalTelemetry()
+    || isOtelSdkDisabled() || isVextTruthy(process.env.VEXT_OTEL_DISABLED)) return;
   const {
-    serviceName,
-    endpoint = "none",
-    headers,
-    instrumentations = [],
-    metricIntervalMs = 15000,
+    serviceName, endpoint = "none", headers, instrumentations = [],
+    metricIntervalMs = 15000, insecure,
   } = options;
-
-  // 使用 createRequire（ESM 文件中 require 未定义；CJS bundle 中 import.meta.url 为 undefined，用 __filename fallback）
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const r = createRequire(
-    typeof __filename !== "undefined" ? __filename : import.meta.url,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  ) as (mod: string) => any;
-
+  const protocol = options.protocol ?? (/^https?:\/\//i.test(endpoint.trim()) ? "http" : "grpc");
+  const r = createRequire(typeof __filename !== "undefined" ? __filename : import.meta.url);
+  const finishRegistration = captureProviderCleanup();
   try {
-    const { NodeSDK } = r("@opentelemetry/sdk-node");
-    const { PeriodicExportingMetricReader } = r("@opentelemetry/sdk-metrics");
-    const { BatchSpanProcessor } = r("@opentelemetry/sdk-trace-base");
-    const { BatchLogRecordProcessor, LoggerProvider } = r("@opentelemetry/sdk-logs");
-    const { logs: otelLogs } = r("@opentelemetry/api-logs");
-    const { resourceFromAttributes } = r("@opentelemetry/resources");
-    const { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } = r("@opentelemetry/semantic-conventions");
-
-    const resource = resourceFromAttributes({
-      [ATTR_SERVICE_NAME]: serviceName,
-      [ATTR_SERVICE_VERSION]: process.env.npm_package_version ?? "0.0.0",
-      "deployment.environment": process.env.NODE_ENV ?? "development",
-    });
-
-    const isNone = !endpoint || endpoint === "none";
-    // 没有 http:// 前缀 → gRPC；有 http:// → HTTP（与 vextjs 适配器判断逻辑一致）
-    const isGrpc = !isNone && !endpoint.startsWith("http");
-    const grpcHost = isGrpc ? endpoint.replace(/^(grpc|http|https):\/\//, "").replace(/\/$/, "") : "";
-    const httpBase = !isNone && !isGrpc ? endpoint : "";
-
-    // ── 构建 span/metric/log 处理器 ───────────────────────────────
-    let spanProcessors: unknown[] = [];
-    let metricExporter: unknown = null;
-    let logProcessor: unknown = null;
-
-    if (!isNone) {
-      if (isGrpc) {
-        // gRPC h2c（node:http2，兼容自建 Jaeger / K8s OTel Collector）
-        const http2 = r("node:http2");
-        const { ProtobufTraceSerializer, ProtobufMetricsSerializer, ProtobufLogsSerializer } =
-          r("@opentelemetry/otlp-transformer");
-        const { ExportResultCode } = r("@opentelemetry/core");
-        const { AggregationTemporality } = r("@opentelemetry/sdk-metrics");
-
-        const TRACE_PATH = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
-        const METRIC_PATH = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
-        const LOG_PATH = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
-        const authority = `http://${grpcHost}`;
-
-        function makeSessionFactory(url: string) {
-          let session: ReturnType<typeof http2.connect> | null = null;
-          return () => {
-            if (!session || session.destroyed) {
-              session = http2.connect(url);
-              session.on("error", () => {});
-            }
-            return session;
-          };
-        }
-
-        function makeGrpcExporter(path: string, serialize: (data: unknown) => Uint8Array, getSession: () => ReturnType<typeof http2.connect>) {
-          return {
-            export(data: unknown, resultCallback: (result: { code: number }) => void) {
-              try {
-                const body = serialize(data);
-                const req = getSession().request({
-                  ":method": "POST",
-                  ":path": path,
-                  "content-type": "application/grpc+proto",
-                  "te": "trailers",
-                  ...headers,
-                });
-                // gRPC framing: 1 byte flag (0=no compress) + 4 byte big-endian length
-                const frame = Buffer.allocUnsafe(5 + body.length);
-                frame[0] = 0;
-                frame.writeUInt32BE(body.length, 1);
-                body.forEach((b: number, i: number) => { frame[5 + i] = b; });
-                req.end(frame);
-                req.on("response", () => { req.resume(); });
-                req.on("end", () => resultCallback({ code: ExportResultCode.SUCCESS }));
-                req.on("error", () => resultCallback({ code: ExportResultCode.FAILED }));
-              } catch {
-                resultCallback({ code: ExportResultCode.FAILED });
-              }
-            },
-            shutdown() { return Promise.resolve(); },
-            forceFlush() { return Promise.resolve(); },
-            selectAggregationTemporality() { return AggregationTemporality.CUMULATIVE; },
-          };
-        }
-
-        const traceSession = makeSessionFactory(authority);
-        const metricSession = makeSessionFactory(authority);
-        const logSession = makeSessionFactory(authority);
-
-        spanProcessors = [
-          new BatchSpanProcessor(makeGrpcExporter(TRACE_PATH, (d) => ProtobufTraceSerializer.serializeRequest(d as never), traceSession)),
-        ];
-        metricExporter = makeGrpcExporter(METRIC_PATH, (d) => ProtobufMetricsSerializer.serializeRequest(d as never), metricSession);
-        logProcessor = new BatchLogRecordProcessor({
-          exporter: makeGrpcExporter(LOG_PATH, (d) => ProtobufLogsSerializer.serializeRequest(d as never), logSession),
-        });
-      } else {
-        // OTLP HTTP
-        const { OTLPTraceExporter } = r("@opentelemetry/exporter-trace-otlp-http");
-        const { OTLPMetricExporter } = r("@opentelemetry/exporter-metrics-otlp-http");
-        const { OTLPLogExporter } = r("@opentelemetry/exporter-logs-otlp-http");
-
-        spanProcessors = [new BatchSpanProcessor(new OTLPTraceExporter({ url: `${httpBase}/v1/traces`, headers }))];
-        metricExporter = new OTLPMetricExporter({ url: `${httpBase}/v1/metrics`, headers });
-        logProcessor = new BatchLogRecordProcessor({
-          exporter: new OTLPLogExporter({ url: `${httpBase}/v1/logs`, headers }),
-        });
-      }
+    const { NodeSDK } = r("@opentelemetry/sdk-node") as typeof import("@opentelemetry/sdk-node");
+    const { PeriodicExportingMetricReader } = r("@opentelemetry/sdk-metrics") as typeof import("@opentelemetry/sdk-metrics");
+    const { BatchSpanProcessor } = r("@opentelemetry/sdk-trace-base") as typeof import("@opentelemetry/sdk-trace-base");
+    const { BatchLogRecordProcessor } = r("@opentelemetry/sdk-logs") as typeof import("@opentelemetry/sdk-logs");
+    const { logs } = r("@opentelemetry/api-logs") as typeof import("@opentelemetry/api-logs");
+    const resources = r("@opentelemetry/resources") as typeof import("@opentelemetry/resources");
+    let exporters: ReturnType<typeof createSignalExporters>;
+    const interval = Number.isFinite(metricIntervalMs) && metricIntervalMs > 0 ? metricIntervalMs : 15000;
+    try {
+      exporters = createSignalExporters({ endpoint, protocol, headers, insecure });
+    } catch {
+      console.warn("[vextjs-opentelemetry/koa] invalid export configuration; SDK export disabled");
     }
-
-    const loggerProvider = new LoggerProvider({
-      resource,
-      processors: logProcessor ? [logProcessor] : [],
-    });
-    otelLogs.setGlobalLoggerProvider(loggerProvider);
-    (globalThis as Record<string, unknown>)._otelLogger = loggerProvider.getLogger(serviceName);
-
+    const resource = resources.resourceFromAttributes({
+      "service.version": process.env.npm_package_version ?? "0.0.0",
+      "deployment.environment": process.env.NODE_ENV ?? "development",
+    }).merge(resources.detectResources({ detectors: resolveSdkResourceDetectors(resources, true) }));
     const sdk = new NodeSDK({
       resource,
-      ...(spanProcessors.length ? { spanProcessors } : {}),
-      ...(metricExporter ? {
-        metricReaders: [new PeriodicExportingMetricReader({
-          exporter: metricExporter,
-          exportIntervalMillis: metricIntervalMs,
-        })],
-      } : {}),
+      serviceName,
+      autoDetectResources: false,
+      spanProcessors: exporters ? [new BatchSpanProcessor(exporters.trace)] : [new DeferredSpanProcessor()],
+      metricReaders: exporters ? [new PeriodicExportingMetricReader({
+        exporter: exporters.metric,
+        exportIntervalMillis: interval,
+      })] : [],
+      logRecordProcessors: exporters ? [new BatchLogRecordProcessor({ exporter: exporters.log })] : [],
       instrumentations,
     });
-
-    sdk.start();
-    process.env.OTEL_SERVICE_NAME = serviceName;
-    process.env.VEXT_OTEL_SDK_STARTED = "1";
-    if (!isNone) {
-      process.env.VEXT_OTEL_EXPORT_MODE = isGrpc ? "otlp-grpc" : "otlp-http";
-      process.env.OTEL_EXPORTER_OTLP_ENDPOINT = isGrpc ? grpcHost : httpBase;
+    try {
+      sdk.start();
+    } catch (error) {
+      void sdk.shutdown().catch(() => undefined);
+      throw error;
     }
-
-    process.on("SIGTERM", () => {
-      void Promise.all([sdk.shutdown(), loggerProvider.shutdown()])
-        .then(() => console.log("[vextjs-opentelemetry] shutdown complete"))
-        .catch((err: Error) => console.error("[vextjs-opentelemetry] shutdown error:", err.message));
-    });
-  } catch (err) {
-    console.warn("[vextjs-opentelemetry/koa] initOtel failed:", (err as Error).message);
+    const cleanup = finishRegistration();
+    const legacyLogger = logs.getLogger(serviceName);
+    (globalThis as Record<string, unknown>)._otelLogger = legacyLogger;
+    runtime.started = true;
+    runtime.fallbackServiceName = serviceName;
+    runtime.status = {
+      sdk: "initialized", serviceName, exportMode: "none", exportTarget: "none",
+      protocol: exporters ? protocol : options.protocol ?? "http",
+      autoInstrumentation: instrumentations.length > 0, samplingRatio: sdkSamplerRatio(),
+      ...exporters?.status,
+    };
+    runtime.settings = {
+      exportConfig: { endpoint, protocol, insecure },
+      exporterIdentity: exporters?.identity,
+      metricIntervalMs: interval,
+      resource: resource.merge(resources.resourceFromAttributes({ "service.name": serviceName })),
+      sampler: process.env.OTEL_TRACES_SAMPLER?.trim() || "parentbased_always_on",
+    };
+    registerSdkShutdown(async () => {
+      try {
+        await sdk.shutdown();
+      } finally {
+        for (const instrumentation of instrumentations) instrumentation.disable();
+        cleanup();
+        const legacyGlobal = globalThis as Record<string, unknown>;
+        if (legacyGlobal._otelLogger === legacyLogger) delete legacyGlobal._otelLogger;
+      }
+    }, false);
+  } catch {
+    for (const instrumentation of instrumentations) instrumentation.disable();
+    finishRegistration()();
+    console.warn("[vextjs-opentelemetry/koa] initOtel failed");
   }
 }

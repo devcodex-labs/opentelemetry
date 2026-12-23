@@ -12,6 +12,7 @@ const {
   mockUpDownCounter,
 } = vi.hoisted(() => {
   const span = {
+    kind: 1, // SpanKind.SERVER
     isRecording: vi.fn(() => true),
     setAttributes: vi.fn(),
     setAttribute: vi.fn(),
@@ -19,8 +20,8 @@ const {
     recordException: vi.fn(),
     updateName: vi.fn(),
     spanContext: vi.fn(() => ({
-      traceId: "abc123traceId00000000000000000000",
-      spanId: "def456spanId0000",
+      traceId: "000000000000000000000000000000a1",
+      spanId: "00000000000000b1",
     })),
   };
   const store: { traceId: string | undefined; spanId: string | undefined } = {
@@ -46,7 +47,8 @@ const {
 
 // ── 模块 Mock ──────────────────────────────────────────────────────────────
 
-vi.mock("@opentelemetry/api", () => ({
+vi.mock("@opentelemetry/api", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@opentelemetry/api")>(),
   trace: { getActiveSpan: mockGetActiveSpan },
   SpanStatusCode: { UNSET: 0, OK: 1, ERROR: 2 },
 }));
@@ -236,7 +238,7 @@ describe("createTracingMiddleware", () => {
       expect(duration).toBeGreaterThanOrEqual(0);
     });
 
-    it("无 route 时回退到 req.path", async () => {
+    it("无 route 时使用固定低基数标签", async () => {
       const metrics = createMockMetrics();
       const middleware = createTracingMiddleware(metrics, {});
       const req = createMockReq({ route: undefined, path: "/fallback-path" });
@@ -246,7 +248,7 @@ describe("createTracingMiddleware", () => {
 
       expect(mockCounter.add).toHaveBeenCalledWith(
         1,
-        expect.objectContaining({ "http.route": "/fallback-path" }),
+        expect.objectContaining({ "http.route": "<unmatched>" }),
       );
     });
 
@@ -370,7 +372,7 @@ describe("createTracingMiddleware", () => {
         }),
       ).rejects.toThrow("unexpected");
 
-      expect(mockSpan.recordException).toHaveBeenCalledWith(err);
+      expect(mockSpan.recordException).toHaveBeenCalledWith({ name: "Error" });
     });
 
     it.each([
@@ -399,7 +401,7 @@ describe("createTracingMiddleware", () => {
       );
     });
 
-    it("异常时设置 Span status 为 ERROR（包含错误消息）", async () => {
+    it("异常时设置 Span status 为 ERROR（不包含原始异常消息）", async () => {
       const middleware = createTracingMiddleware(createMockMetrics(), {});
       const req = createMockReq();
       const res = createMockRes();
@@ -412,7 +414,7 @@ describe("createTracingMiddleware", () => {
 
       expect(mockSpan.setStatus).toHaveBeenCalledWith({
         code: 2, // SpanStatusCode.ERROR
-        message: "fatal error",
+        message: "HTTP 500",
       });
     });
   });
@@ -427,7 +429,7 @@ describe("createTracingMiddleware", () => {
 
       await (middleware as Function)(req, res, async () => {});
 
-      expect(mockStore.traceId).toBe("abc123traceId00000000000000000000");
+      expect(mockStore.traceId).toBe("000000000000000000000000000000a1");
     });
 
     it("span 录制时写入 store.spanId", async () => {
@@ -437,7 +439,7 @@ describe("createTracingMiddleware", () => {
 
       await (middleware as Function)(req, res, async () => {});
 
-      expect(mockStore.spanId).toBe("def456spanId0000");
+      expect(mockStore.spanId).toBe("00000000000000b1");
     });
 
     it("span 未录制（isRecording: false）时不写入 ALS", async () => {

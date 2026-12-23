@@ -51,6 +51,7 @@
 import { trace } from "@opentelemetry/api";
 import type { Context } from "koa";
 import { createKoaMiddleware } from "./koa.js";
+import { sdkRuntime } from "../core/sdk-runtime.js";
 import type { HttpOtelOptions } from "../core/types.js";
 
 export type { HttpOtelOptions };
@@ -104,6 +105,7 @@ export type EggOtelOptions<TEggCtx extends EggContextLike = EggContextLike> =
   HttpOtelOptions<TEggCtx>;
 
 const ZERO_TRACE_ID = "00000000000000000000000000000000";
+const appsWithShutdownHook = new WeakSet<object>();
 
 /**
  * Egg.js 中间件工厂
@@ -126,8 +128,19 @@ export function createEggMiddleware<TEggCtx extends EggContextLike = EggContextL
 
   return function eggMiddlewareFactory(
     _options: unknown,
-    _app: unknown,
+    app: unknown,
   ): EggMiddleware<TEggCtx> {
+    if (app && typeof app === "object" && "beforeClose" in app
+      && typeof app.beforeClose === "function" && !appsWithShutdownHook.has(app)) {
+      app.beforeClose(async () => {
+        // Egg exits after its close hooks, so let the SDK's signal listener
+        // start shutdown and wait for it without taking over SDK ownership.
+        await Promise.resolve();
+        await sdkRuntime().shutdownPromise?.catch(() => undefined);
+      });
+      appsWithShutdownHook.add(app);
+    }
+
     return async function otelEggMiddleware(
       ctx: TEggCtx,
       next: () => Promise<void>,

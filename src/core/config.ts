@@ -12,6 +12,7 @@ import { join } from "node:path";
 
 import type { OtelConfig } from "./types.js";
 import { DEFAULT_SERVICE_NAME } from "./types.js";
+import { isVextAutoPreload } from "./preload-gate.js";
 
 export interface PackageJsonOtelConfig {
   enabled?: boolean;
@@ -22,6 +23,8 @@ export interface PackageJsonOtelConfig {
   headers?: Record<string, string>;
   sampling?: { ratio?: number };
   metricIntervalMs?: number;
+  resourceAttributes?: OtelConfig["resourceAttributes"];
+  insecure?: boolean;
 }
 
 export interface ResolvedPackageOtelConfig {
@@ -30,10 +33,12 @@ export interface ResolvedPackageOtelConfig {
   preloadSdk?: boolean;
   serviceName?: string;
   endpoint?: string;
-  protocol?: "http" | "grpc";
+  protocol?: string;
   headers?: Record<string, string>;
   samplingRatio?: number;
   metricIntervalMs?: number;
+  resourceAttributes?: OtelConfig["resourceAttributes"];
+  insecure?: boolean;
 }
 
 interface AppPackageJson {
@@ -45,21 +50,9 @@ interface AppPackageJson {
 
 // ── 协议解析 ──────────────────────────────────────────────────
 
-/**
- * 从 OTEL_EXPORTER_OTLP_PROTOCOL 环境变量解析协议
- * OTel 标准值：http/protobuf（→ http）、grpc（→ grpc）
- */
-function resolveProtocolFromEnv(): "http" | "grpc" | undefined {
-  const proto = process.env.OTEL_EXPORTER_OTLP_PROTOCOL;
-  if (!proto) return undefined;
-  if (proto === "grpc") return "grpc";
-  if (proto.startsWith("http")) return "http";
-  return undefined;
-}
-
 function resolveProtocol(value: unknown): "http" | "grpc" | undefined {
   if (value === "grpc") return "grpc";
-  if (typeof value === "string" && value.startsWith("http")) return "http";
+  if (value === "http" || value === "http/json" || value === "http/protobuf") return "http";
   return undefined;
 }
 
@@ -69,11 +62,10 @@ function resolveProtocol(value: unknown): "http" | "grpc" | undefined {
  * 从 OTEL_EXPORTER_OTLP_HEADERS 环境变量解析请求头
  * 格式：key1=value1,key2=value2
  */
-function parseHeadersFromEnv(): Record<string, string> | undefined {
-  const raw = process.env.OTEL_EXPORTER_OTLP_HEADERS;
+function parseHeadersFromEnv(raw: string | undefined): Record<string, string> | undefined {
   if (!raw) return undefined;
   try {
-    const result: Record<string, string> = {};
+    const result: Record<string, string> = Object.create(null);
     for (const pair of raw.split(",")) {
       const idx = pair.indexOf("=");
       if (idx > 0) {
@@ -89,7 +81,8 @@ function parseHeadersFromEnv(): Record<string, string> | undefined {
 
 function readAppPackageJson(): AppPackageJson | undefined {
   try {
-    const raw = readFileSync(join(process.cwd(), "package.json"), "utf8");
+    const root = isVextAutoPreload() ? process.env.VEXT_ROOT! : process.cwd();
+    const raw = readFileSync(join(root, "package.json"), "utf8");
     return JSON.parse(raw) as AppPackageJson;
   } catch {
     return undefined;
@@ -128,11 +121,8 @@ export function resolvePackageOtelConfig(): ResolvedPackageOtelConfig {
         : undefined,
     serviceName: packageOtel?.serviceName,
     endpoint: packageOtel?.endpoint,
-    protocol: resolveProtocol(packageOtel?.protocol),
-    headers:
-      normalizedHeaders && Object.keys(normalizedHeaders).length > 0
-        ? normalizedHeaders
-        : undefined,
+    protocol: packageOtel?.protocol,
+    headers: normalizedHeaders,
     samplingRatio:
       typeof packageOtel?.sampling?.ratio === "number" &&
       packageOtel.sampling.ratio >= 0 &&
@@ -140,10 +130,12 @@ export function resolvePackageOtelConfig(): ResolvedPackageOtelConfig {
         ? packageOtel.sampling.ratio
         : undefined,
     metricIntervalMs:
-      typeof packageOtel?.metricIntervalMs === "number" &&
+      Number.isFinite(packageOtel?.metricIntervalMs) && packageOtel?.metricIntervalMs !== undefined &&
       packageOtel.metricIntervalMs > 0
         ? packageOtel.metricIntervalMs
         : undefined,
+    resourceAttributes: packageOtel?.resourceAttributes,
+    insecure: packageOtel?.insecure,
   };
 }
 
@@ -154,48 +146,114 @@ export function resolvePackageOtelConfig(): ResolvedPackageOtelConfig {
  *
  * 优先级：package.json vext.otel.* > OTel 标准环境变量 > package.json.name > 内置默认值
  */
-export function resolveOtelConfig(): OtelConfig {
-  const packageConfig = resolvePackageOtelConfig();
-  const serviceName =
-    packageConfig.serviceName ??
-    process.env.OTEL_SERVICE_NAME ??
-    packageConfig.packageName ??
-    DEFAULT_SERVICE_NAME;
+export type SdkConfigSource = Omit<Partial<OtelConfig>, "sampling"> & { sampling?: { ratio?: number } };
+export type ResolvedSdkConfig = OtelConfig & { useSdkSampler: boolean; invalidTarget: boolean };
 
-  const endpoint =
-    packageConfig.endpoint ?? process.env.OTEL_EXPORTER_OTLP_ENDPOINT ?? "none";
+export function sdkSamplerRatio(): number {
+  switch (process.env.OTEL_TRACES_SAMPLER?.trim()) {
+    case "always_off":
+    case "parentbased_always_off":
+      return 0;
+    case "traceidratio":
+    case "parentbased_traceidratio": {
+      const value = Number(process.env.OTEL_TRACES_SAMPLER_ARG?.trim() || "1");
+      return value >= 0 && value <= 1 ? value : 1;
+    }
+    default:
+      return 1;
+  }
+}
 
-  const protocol: "http" | "grpc" =
-    packageConfig.protocol ?? resolveProtocolFromEnv() ?? "http";
-
-  const headers = packageConfig.headers ?? parseHeadersFromEnv();
-
-  const samplingRatio = (() => {
-    if (packageConfig.samplingRatio !== undefined)
-      return packageConfig.samplingRatio;
-    const envRatio = parseFloat(process.env.OTEL_TRACES_SAMPLER_ARG ?? "");
-    if (!isNaN(envRatio) && envRatio >= 0 && envRatio <= 1) return envRatio;
-    return 1.0;
-  })();
-
-  const metricIntervalMs = (() => {
-    if (packageConfig.metricIntervalMs !== undefined)
-      return packageConfig.metricIntervalMs;
-    const env = parseInt(process.env.OTEL_METRIC_EXPORT_INTERVAL ?? "", 10);
-    if (!isNaN(env) && env > 0) return env;
-    return 15000;
-  })();
+export function resolveOtelConfig(
+  packageConfig = resolvePackageOtelConfig(),
+  options: SdkConfigSource = {},
+  application: SdkConfigSource = {},
+  allowEnvEndpoint = true,
+): ResolvedSdkConfig {
+  const sources = [
+    options,
+    application,
+    {
+      ...packageConfig,
+      sampling: packageConfig.samplingRatio === undefined ? undefined : { ratio: packageConfig.samplingRatio },
+    },
+  ];
+  const endpointIndex = sources.findIndex((source) => source.endpoint !== undefined);
+  const endpoint = endpointIndex < 0
+    ? (allowEnvEndpoint ? process.env.OTEL_EXPORTER_OTLP_ENDPOINT ?? "none" : "none")
+    : sources[endpointIndex].endpoint!;
+  const envProtocol = process.env.OTEL_EXPORTER_OTLP_PROTOCOL?.trim();
+  const protocolValue = sources.find((source) => source.protocol !== undefined)?.protocol
+    ?? (envProtocol || undefined);
+  const protocol = resolveProtocol(protocolValue);
+  const invalidTarget = protocolValue !== undefined && protocol === undefined;
+  const headers = sources.slice(0, endpointIndex < 0 ? sources.length : endpointIndex + 1)
+    .find((source) => source.headers !== undefined)?.headers;
+  const configuredRatio = sources.find((source) => source.sampling?.ratio !== undefined)?.sampling?.ratio;
+  const validRatio = (value: unknown): value is number =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+  const envRatio = parseFloat(process.env.OTEL_TRACES_SAMPLER_ARG ?? "");
+  const samplingRatio = validRatio(configuredRatio) ? configuredRatio : validRatio(envRatio) ? envRatio : 1;
+  const useSdkSampler = !validRatio(configuredRatio) && !(validRatio(envRatio) && envRatio < 1);
+  const interval = sources.find((source) => source.metricIntervalMs !== undefined)?.metricIntervalMs
+    ?? parseInt(process.env.OTEL_METRIC_EXPORT_INTERVAL ?? "", 10);
+  const serviceName = [
+    ...sources.map((source) => source.serviceName),
+    process.env.OTEL_SERVICE_NAME,
+    packageConfig.packageName,
+  ].find((name) => typeof name === "string" && name.trim().length > 0) ?? DEFAULT_SERVICE_NAME;
 
   return {
     enabled: packageConfig.enabled,
     preloadSdk: packageConfig.preloadSdk,
     serviceName,
-    endpoint,
-    protocol,
+    endpoint: !invalidTarget && typeof endpoint === "string" ? endpoint : "none",
+    protocol: protocol ?? "http",
     headers,
-    sampling: { ratio: samplingRatio },
-    metricIntervalMs,
+    sampling: { ratio: useSdkSampler ? sdkSamplerRatio() : samplingRatio },
+    metricIntervalMs: Number.isFinite(interval) && interval > 0 ? interval : 15000,
+    resourceAttributes: {
+      ...packageConfig.resourceAttributes,
+      ...application.resourceAttributes,
+      ...options.resourceAttributes,
+    },
+    insecure: sources.slice(0, endpointIndex < 0 ? sources.length : endpointIndex + 1)
+      .find((source) => source.insecure !== undefined)?.insecure,
+    useSdkSampler,
+    invalidTarget: invalidTarget || typeof endpoint !== "string",
   };
+}
+
+export type OtlpSignal = "TRACES" | "METRICS" | "LOGS";
+
+export function matchingEnvTargets(
+  endpoint: string,
+  signalUrl: string,
+  signal: OtlpSignal,
+  protocol: "http" | "grpc",
+): string[] {
+  const same = (left: string | undefined, right: string) =>
+    left?.trim().replace(/\/$/, "") === right.trim().replace(/\/$/, "");
+  const generic = "OTEL_EXPORTER_OTLP";
+  const specific = `${generic}_${signal}`;
+  const genericTarget = process.env[`${generic}_ENDPOINT`];
+  const specificTarget = process.env[`${specific}_ENDPOINT`];
+  const genericProtocol = process.env[`${generic}_PROTOCOL`];
+  const signalProtocol = process.env[`${specific}_PROTOCOL`];
+  if (signalProtocol !== undefined && resolveProtocol(signalProtocol) !== protocol) return [];
+  const genericMatches = same(genericTarget, endpoint)
+    && (genericProtocol === undefined || resolveProtocol(genericProtocol) === protocol);
+  if (specificTarget !== undefined && !same(specificTarget, signalUrl)
+    && !(protocol === "grpc" && same(specificTarget, endpoint))) return [];
+  return [
+    ...(specificTarget !== undefined || genericMatches ? [specific] : []),
+    ...(genericMatches ? [generic] : []),
+  ];
+}
+
+export function readTargetEnvHeaders(prefixes: string[]): Record<string, string> {
+  const prefix = prefixes.find((source) => process.env[`${source}_HEADERS`] !== undefined);
+  return prefix ? parseHeadersFromEnv(process.env[`${prefix}_HEADERS`]) ?? {} : {};
 }
 
 /** 将 headers 对象序列化为 OTLP 标准格式（key=value,key=value）*/

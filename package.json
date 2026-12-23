@@ -1,6 +1,6 @@
 {
   "name": "@devcodex/opentelemetry",
-  "version": "2.1.20",
+  "version": "2.2.0",
   "description": "Framework-agnostic OpenTelemetry SDK wrapper — zero-config traces, metrics, Span API and multi-framework adapters",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -95,6 +95,8 @@
     "@opentelemetry/exporter-trace-otlp-http": "0.221.0",
     "@opentelemetry/instrumentation": "0.221.0",
     "@opentelemetry/instrumentation-runtime-node": "0.34.0",
+    "@opentelemetry/otlp-exporter-base": "0.221.0",
+    "@opentelemetry/otlp-grpc-exporter-base": "0.221.0",
     "@opentelemetry/otlp-transformer": "0.221.0",
     "@opentelemetry/resources": "2.10.0",
     "@opentelemetry/sdk-logs": "0.221.0",

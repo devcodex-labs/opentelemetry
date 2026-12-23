@@ -23,6 +23,7 @@ import {
   existsSync as _existsSync,
 } from "node:fs";
 import { join, resolve, isAbsolute } from "node:path";
+import type { Resource } from "@opentelemetry/resources";
 import type { ExportMode, OtelConfig } from "./types.js";
 
 // ── endpoint 解析 ─────────────────────────────────────────────
@@ -154,8 +155,8 @@ export function createFileSpanExporter(exportDir: string) {
             attributes: span.attributes,
             events: span.events,
             links: span.links,
-            resource: (span.resource as Record<string, unknown> | undefined)?._attributes,
-            instrumentationLibrary: span.instrumentationLibrary,
+            resource: (span.resource as Resource | undefined)?.attributes,
+            instrumentationLibrary: span.instrumentationLibrary ?? span.instrumentationScope,
             droppedAttributesCount: span.droppedAttributesCount,
             droppedEventsCount: span.droppedEventsCount,
             droppedLinksCount: span.droppedLinksCount,
@@ -185,7 +186,7 @@ export function createFileMetricExporter(exportDir: string) {
         const timestamp = new Date().toISOString();
         appendFileSync(
           metricsFile,
-          JSON.stringify({ timestamp, metrics }) + "\n",
+          JSON.stringify({ timestamp, metrics }, includeResourceAttributes) + "\n",
           "utf-8",
         );
         resultCallback({ code: 0 });
@@ -210,7 +211,7 @@ export function createFileLogExporter(exportDir: string) {
     ) {
       try {
         for (const record of logRecords) {
-          appendFileSync(logFile, JSON.stringify(record) + "\n", "utf-8");
+          appendFileSync(logFile, JSON.stringify(record, includeResourceAttributes) + "\n", "utf-8");
         }
         resultCallback({ code: 0 });
       } catch {
@@ -222,56 +223,9 @@ export function createFileLogExporter(exportDir: string) {
   };
 }
 
-// ── gRPC 导出器（动态 import，降级处理）─────────────────────
-
-export async function tryCreateGrpcExporters(endpoint: string, headers?: Record<string, string>): Promise<{
-  traceExporter: unknown;
-  metricExporter: unknown;
-  ok: boolean;
-}> {
-  try {
-    const [
-      { OTLPTraceExporter },
-      { OTLPMetricExporter },
-    ] = await Promise.all([
-      import("@opentelemetry/exporter-trace-otlp-grpc"),
-      import("@opentelemetry/exporter-metrics-otlp-grpc"),
-    ]);
-
-    const grpcOptions = {
-      url: endpoint,
-      ...(headers ? { metadata: headersToGrpcMetadata(headers) } : {}),
-    };
-
-    return {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      traceExporter: new OTLPTraceExporter(grpcOptions as any),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      metricExporter: new OTLPMetricExporter(grpcOptions as any),
-      ok: true,
-    };
-  } catch {
-    console.warn(
-      "[vextjs-opentelemetry/instrumentation] gRPC exporters not available. " +
-      "Falling back to HTTP.\n" +
-      "  npm install @opentelemetry/exporter-trace-otlp-grpc " +
-      "@opentelemetry/exporter-metrics-otlp-grpc",
-    );
-    return { traceExporter: null, metricExporter: null, ok: false };
+function includeResourceAttributes(key: string, value: unknown): unknown {
+  if (key === "resource" && value && typeof value === "object" && "attributes" in value) {
+    return { ...value, attributes: value.attributes };
   }
-}
-
-function headersToGrpcMetadata(headers: Record<string, string>) {
-  // 动态构建 grpc.Metadata 以避免编译期依赖
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const grpc = require("@grpc/grpc-js") as { Metadata: new () => { add(k: string, v: string): void } };
-    const metadata = new grpc.Metadata();
-    for (const [k, v] of Object.entries(headers)) {
-      metadata.add(k, v);
-    }
-    return metadata;
-  } catch {
-    return undefined;
-  }
+  return value;
 }

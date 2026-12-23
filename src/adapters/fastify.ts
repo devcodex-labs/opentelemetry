@@ -6,10 +6,10 @@
 //   await fastify.register(createFastifyPlugin({ serviceName: "my-app" }));
 //
 // 实现方式：
-//   Fastify 无 Promise-based 中间件机制，使用三个生命周期 Hook：
+//   Fastify 无 Promise-based 中间件机制，使用请求生命周期 Hook：
 //   - onRequest：请求开始，初始化 CoreRequestState
-//   - onResponse：请求成功结束，记录指标和 Span 属性
-//   - onError：请求异常结束，标记 Span ERROR 状态
+//   - onResponse：按实际响应结束，记录指标和 Span 属性
+//   - onError：暂存异常，等待最终响应
 
 import type {
     FastifyPluginAsync,
@@ -48,7 +48,7 @@ declare module "fastify" {
 /**
  * 创建 Fastify 追踪插件
  *
- * 注册三个生命周期 Hook（onRequest / onResponse / onError），
+ * 注册生命周期 Hook（onRequest / onResponse / onError），
  * 完成 Span 标注与 HTTP 指标记录。
  *
  * @param options 追踪选项（全部可选）
@@ -66,8 +66,33 @@ export function createFastifyPlugin(options: HttpOtelOptions<{ request: FastifyR
     fastify.decorateRequest("_otelState", undefined);
     fastify.decorateRequest("withSpan", withSpan);
 
+    const requests = new WeakMap<FastifyRequest, { onClose: () => void; error?: Error }>();
+    function finish(request: FastifyRequest, reply: FastifyReply, status: number, error?: Error): void {
+      const state = request._otelState;
+      if (!state || !requests.delete(request)) return;
+      const path = request.url.split("?")[0] ?? request.url;
+      const requestId = request.headers["x-request-id"];
+      const responseSize = reply.getHeader("content-length");
+      const finalCtx: HttpObservationContext = {
+        phase: "end",
+        method: request.method,
+        path,
+        route: request.routeOptions?.url ?? (request as { routerPath?: string }).routerPath ?? path,
+        requestId: Array.isArray(requestId) ? requestId[0] : requestId,
+        headers: request.headers as Record<string, string | string[] | undefined>,
+        query: normalizeQueryRecord(request.query),
+        params: normalizeParamsRecord(request.params),
+        body: request.body,
+        requestSize: request.headers["content-length"] ? parseInt(String(request.headers["content-length"]), 10) : undefined,
+        responseSize: responseSize ? parseInt(String(responseSize), 10) : undefined,
+      };
+      const raw = { request, reply };
+      if (error) handlers.onRequestError(state, finalCtx, error, raw, status);
+      else handlers.onRequestEnd(state, finalCtx, status, raw);
+    }
+
     // ── Hook 1: onRequest — 请求开始 ──────────────────────
-    fastify.addHook("onRequest", async (request: FastifyRequest, _reply: FastifyReply) => {
+    fastify.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
       // 默认注入（保底）：框架可在后续 onRequest hook 中覆盖 request.withSpan 实现扩展
       if (!request.withSpan) {
         request.withSpan = withSpan;
@@ -85,60 +110,26 @@ export function createFastifyPlugin(options: HttpOtelOptions<{ request: FastifyR
         body: request.body,
         requestSize: request.headers["content-length"] ? parseInt(String(request.headers["content-length"]), 10) : undefined,
       };
-      request._otelState = handlers.onRequestStart(ctx, { request, reply: _reply });
+      request._otelState = handlers.onRequestStart(ctx, { request, reply });
+      const onClose = () => {
+        if (reply.raw.writableFinished) return;
+        finish(request, reply, reply.raw.headersSent ? reply.raw.statusCode : 499,
+          requests.get(request)?.error ?? new Error("Request aborted"));
+      };
+      requests.set(request, { onClose });
+      reply.raw.once("close", onClose);
     });
 
-    // ── Hook 2: onResponse — 请求成功结束 ─────────────────
-    fastify.addHook("onResponse", async (request: FastifyRequest, reply: FastifyReply) => {
-      if (!request._otelState) return;
-      const basePath = request.url.split("?")[0] ?? request.url;
-      const requestId = request.headers["x-request-id"];
-      // routeOptions.url 是 Fastify v5 API；v4 中使用 routerPath
-      const routeTemplate =
-        request.routeOptions?.url ??
-        (request as unknown as { routerPath?: string }).routerPath ??
-        basePath;
-      const responseSize = reply.getHeader("content-length");
-      const finalCtx: HttpObservationContext = {
-        phase: "end",
-        method: request.method,
-        path: basePath,
-        route: routeTemplate,
-        requestId: Array.isArray(requestId) ? requestId[0] : requestId,
-        headers: request.headers as Record<string, string | string[] | undefined>,
-        query: normalizeQueryRecord(request.query),
-        params: normalizeParamsRecord(request.params),
-        body: request.body,
-        requestSize: request.headers["content-length"] ? parseInt(String(request.headers["content-length"]), 10) : undefined,
-        responseSize: responseSize ? parseInt(String(responseSize), 10) : undefined,
-      };
-      handlers.onRequestEnd(request._otelState, finalCtx, reply.statusCode, { request, reply });
+    fastify.addHook("onResponse", async (request, reply) => {
+      const pending = requests.get(request);
+      if (!pending) return;
+      reply.raw.off("close", pending.onClose);
+      finish(request, reply, reply.statusCode, pending.error);
     });
 
-    // ── Hook 3: onError — 请求异常结束 ────────────────────
-    fastify.addHook("onError", async (request: FastifyRequest, _reply: FastifyReply, error: Error) => {
-      if (!request._otelState) return;
-      const basePath = request.url.split("?")[0] ?? request.url;
-      const requestId = request.headers["x-request-id"];
-      const routeTemplate =
-        request.routeOptions?.url ??
-        (request as unknown as { routerPath?: string }).routerPath ??
-        basePath;
-      const responseSize = _reply.getHeader("content-length");
-      const ctx: HttpObservationContext = {
-        phase: "end",
-        method: request.method,
-        path: basePath,
-        route: routeTemplate,
-        requestId: Array.isArray(requestId) ? requestId[0] : requestId,
-        headers: request.headers as Record<string, string | string[] | undefined>,
-        query: normalizeQueryRecord(request.query),
-        params: normalizeParamsRecord(request.params),
-        body: request.body,
-        requestSize: request.headers["content-length"] ? parseInt(String(request.headers["content-length"]), 10) : undefined,
-        responseSize: responseSize ? parseInt(String(responseSize), 10) : undefined,
-      };
-      handlers.onRequestError(request._otelState, ctx, error, { request, reply: _reply });
+    fastify.addHook("onError", async (request, _reply, error) => {
+      const pending = requests.get(request);
+      if (pending) pending.error = error;
     });
   };
 

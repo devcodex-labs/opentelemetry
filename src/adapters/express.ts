@@ -81,27 +81,27 @@ export function createExpressMiddleware(options: HttpOtelOptions<{ req: Request;
 
     const state = handlers.onRequestStart(ctx, { req, res });
 
-    res.on("finish", () => {
+    const endContext = (): HttpObservationContext => {
       // finish 时路由已完成匹配，req.route?.path 可获取路由模板
       const responseSize = res.getHeader?.("content-length");
-      const finalCtx: HttpObservationContext = {
+      return {
         ...ctx,
         phase: "end",
-        route: req.route?.path ?? req.path,
+        route: req.route?.path ?? "<unmatched>",
         responseSize: responseSize ? parseInt(String(responseSize), 10) : undefined,
       };
-      handlers.onRequestEnd(state, finalCtx, res.statusCode, { req, res });
-    });
+    };
 
-    res.on("error", (err: unknown) => {
-      const responseSize = res.getHeader?.("content-length");
-      const finalCtx: HttpObservationContext = {
-        ...ctx,
-        phase: "end",
-        route: req.route?.path ?? req.path,
-        responseSize: responseSize ? parseInt(String(responseSize), 10) : undefined,
-      };
-      handlers.onRequestError(state, finalCtx, err, { req, res });
+    const onFinish = () => handlers.onRequestEnd(state, endContext(), res.statusCode, { req, res });
+    const onError = (error: unknown) => handlers.onRequestError(state, endContext(), error, { req, res });
+    res.on("finish", onFinish);
+    res.on("error", onError);
+    res.on("close", () => {
+      res.off?.("finish", onFinish);
+      res.off?.("error", onError);
+      if (!res.writableFinished) {
+        handlers.onRequestError(state, endContext(), new Error("Request aborted"), { req, res }, res.headersSent ? res.statusCode : 499);
+      }
     });
 
     next();

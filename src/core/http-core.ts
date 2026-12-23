@@ -18,7 +18,6 @@ import type {
   HttpObservationContext,
   HttpOtelOptions,
   ObservationAttributeMap,
-  ObservationAttributeResolver,
   RequestCaptureOptions,
   RequestLifecycleInfo,
 } from "./types.js";
@@ -69,6 +68,8 @@ export interface CoreRequestState {
   readonly shouldTrace: boolean;
   readonly shouldMetric: boolean;
   readonly activeSpan: Span | undefined;
+  finished?: boolean;
+  countedActive?: boolean;
 }
 
 /** buildCoreHandlers 返回的三阶段处理器 */
@@ -95,10 +96,10 @@ export interface CoreHandlers {
   /**
    * 请求异常阶段（未捕获异常）
    * - recordException + setStatus(ERROR)
-   * - 以 statusCode=500 记录指标
+   * - 使用适配器提供的状态码记录指标，缺省为 500
    * - 活跃请求数 -1
    */
-  onRequestError(state: CoreRequestState, ctx: HttpObservationContext, err: unknown, raw: unknown): void;
+  onRequestError(state: CoreRequestState, ctx: HttpObservationContext, err: unknown, raw: unknown, statusCode?: number): void;
 }
 
 interface NormalizedCaptureField {
@@ -173,7 +174,7 @@ function getEffectiveSensitiveKeys(
   normalized: NormalizedCaptureSelection,
   capture: RequestCaptureOptions<unknown>,
 ): (string | RegExp)[] {
-  return normalized.sensitiveKeys ?? capture.sensitiveKeys ?? DEFAULT_SENSITIVE_KEYS;
+  return [...DEFAULT_SENSITIVE_KEYS, ...(normalized.sensitiveKeys ?? capture.sensitiveKeys ?? [])];
 }
 
 function getEffectiveMaxValueLength(
@@ -212,12 +213,12 @@ function getValueByPath(source: unknown, sourcePath: string): unknown {
 
 function setValueByPath(target: Record<string, unknown>, path: string, value: unknown): void {
   const segments = path.split(".").filter(Boolean);
-  if (segments.length === 0) return;
+  if (segments.length === 0 || segments.some((segment) => ["__proto__", "constructor", "prototype"].includes(segment))) return;
 
   let current: Record<string, unknown> = target;
   for (let index = 0; index < segments.length - 1; index += 1) {
     const segment = segments[index];
-    const next = current[segment];
+    const next = Object.hasOwn(current, segment) ? current[segment] : undefined;
     if (!isRecord(next)) {
       current[segment] = {};
     }
@@ -242,7 +243,7 @@ function toAttributeValue(
 ): string | number | boolean | undefined {
   if (value === undefined || value === null) return undefined;
 
-  const sensitiveKeys = normalized ? getEffectiveSensitiveKeys(normalized, capture) : capture.sensitiveKeys ?? DEFAULT_SENSITIVE_KEYS;
+  const sensitiveKeys = normalized ? getEffectiveSensitiveKeys(normalized, capture) : [...DEFAULT_SENSITIVE_KEYS, ...(capture.sensitiveKeys ?? [])];
   if (rule.redact !== undefined || matchesCaptureKey(attributeKey, sourceKey, sensitiveKeys)) {
     if (typeof rule.redact === "string") return rule.redact;
     return REDACTED_VALUE;
@@ -651,6 +652,26 @@ export function resolveCapturedAttributes(
   };
 }
 
+export function observeSafely<T>(observe: () => T, callback?: string): T | undefined {
+  try {
+    return observe();
+  } catch {
+    // Telemetry callbacks, instrument implementations and user-provided
+    // getters must not replace an application response or error.
+    if (callback) observeSafely(() => console.warn("[vextjs-opentelemetry] telemetry callback failed: " + callback));
+    return undefined;
+  }
+}
+
+export function runLifecycleCallback(run: () => void, name: string): void {
+  const result: unknown = observeSafely(run, name);
+  if (result !== null && (typeof result === "object" || typeof result === "function")) {
+    void Promise.resolve(result).catch(() => observeSafely(() => {
+      console.warn("[vextjs-opentelemetry] telemetry callback failed: " + name);
+    }));
+  }
+}
+
 // ── 工厂函数 ─────────────────────────────────────────────────
 
 /**
@@ -707,203 +728,101 @@ export function buildCoreHandlers<TRaw = unknown>(
     );
   }
 
-  function resolveLabels(ctx: HttpObservationContext, raw: TRaw): Record<string, string | number | boolean> {
-    if (!labelsFn) return {};
-    try {
-      return typeof labelsFn === "function" ? labelsFn(ctx, raw) : labelsFn;
-    } catch {
-      console.warn("[vextjs-opentelemetry] metrics.labels resolver threw an error, using defaults");
-      return {};
-    }
-  }
-
-  function resolveAttributes(
-    resolver: ObservationAttributeResolver<TRaw> | undefined,
+  function recordEnd(
+    state: CoreRequestState,
     ctx: HttpObservationContext,
+    statusCode: number,
     raw: TRaw,
-  ): ObservationAttributeMap {
-    if (!resolver) return {};
-    try {
-      return typeof resolver === "function" ? resolver(ctx, raw) : resolver;
-    } catch {
-      console.warn("[vextjs-opentelemetry] attribute resolver threw an error, using defaults");
-      return {};
+    failure?: { error: unknown },
+  ): void {
+    if (state.finished) return;
+    state.finished = true;
+    const duration = Math.round(performance.now() - state.startTime);
+    const route = ctx.route ?? ctx.path;
+    const finalCtx: HttpObservationContext = {
+      ...ctx, phase: "end", route, statusCode, latencyMs: duration,
+    };
+    if (state.shouldMetric) {
+      if (state.countedActive) observeSafely(() => httpActiveRequests.add(-1, { "http.method": finalCtx.method }));
+      const labels = {
+        "http.method": finalCtx.method,
+        "http.status_code": statusCode,
+        "http.route": route,
+        ...observeSafely(() => ({ ...(typeof labelsFn === "function" ? labelsFn(finalCtx, raw) : labelsFn) }), "metrics.labels"),
+      };
+      observeSafely(() => httpRequestTotal.add(1, labels));
+      observeSafely(() => httpRequestDuration.record(duration, labels));
+      if (finalCtx.responseSize !== undefined && !failure) {
+        const size = finalCtx.responseSize;
+        observeSafely(() => httpResponseSize.record(size, { "http.method": finalCtx.method, "http.status_code": statusCode }));
+      }
     }
-  }
 
-  function invokeLifecycleStart(ctx: HttpObservationContext, raw: TRaw): void {
-    if (!lifecycle?.onStart) return;
-    try {
-      lifecycle.onStart(ctx, raw);
-    } catch (e) {
-      console.warn("[vextjs-opentelemetry] lifecycle.onStart threw:", (e as Error).message ?? e);
-    }
-  }
+    observeSafely(() => {
+      const span = state.activeSpan;
+      if (!state.shouldTrace || !span?.isRecording()) return;
+      const captured = observeSafely(() => resolveCapturedAttributes(finalCtx, capture));
+      const late = observeSafely(() => ({
+        ...(typeof endAttributesFn === "function" ? endAttributesFn(finalCtx, raw) : endAttributesFn),
+      }));
+      span.setAttributes({ "http.route": route, "http.status_code": statusCode, ...captured, ...late });
+      const name = observeSafely(() => spanNameResolver?.(finalCtx, raw));
+      if (name !== undefined) span.updateName(name);
+      if (failure || statusCode >= 400) {
+        span.setStatus({ code: SpanStatusCode.ERROR, message: "HTTP " + statusCode });
+        if (failure?.error instanceof Error) span.recordException({ name: "Error" });
+      }
+    });
 
-  function invokeLifecycleEnd(ctx: HttpObservationContext, raw: TRaw, info: RequestLifecycleInfo): void {
-    if (!lifecycle?.onEnd) return;
-    try {
-      lifecycle.onEnd(ctx, raw, info);
-    } catch (e) {
-      console.warn("[vextjs-opentelemetry] lifecycle.onEnd threw:", (e as Error).message ?? e);
-    }
-  }
-
-  function getTraceId(activeSpan: Span | undefined): string {
-    try {
-      return activeSpan?.spanContext?.().traceId ?? "";
-    } catch {
-      return "";
-    }
+    if (lifecycle) runLifecycleCallback(() => lifecycle.onEnd?.(finalCtx, raw, {
+      traceId: observeSafely(() => state.activeSpan?.spanContext().traceId) ?? "",
+      statusCode,
+      latencyMs: duration,
+      ...failure,
+    }), "lifecycle.onEnd");
   }
 
   return {
     onRequestStart(ctx: HttpObservationContext, raw: TRaw): CoreRequestState {
       const startTime = performance.now();
-
       const shouldTrace = tracingEnabled && !isIgnoredPath(ctx.path);
       const shouldMetric = metricsEnabled && !isIgnoredPath(ctx.path);
       const activeSpan = trace.getActiveSpan();
       const startCtx: HttpObservationContext = {
-        ...ctx,
-        phase: "start",
-        route: ctx.route,
-        statusCode: undefined,
-        latencyMs: undefined,
+        ...ctx, phase: "start", statusCode: undefined, latencyMs: undefined,
       };
 
+      let countedActive = false;
       if (shouldMetric) {
-        httpActiveRequests.add(1, { "http.method": startCtx.method });
+        observeSafely(() => {
+          httpActiveRequests.add(1, { "http.method": startCtx.method });
+          countedActive = true;
+        });
         if (startCtx.requestSize !== undefined) {
-          httpRequestSize.record(startCtx.requestSize, { "http.method": startCtx.method });
+          const size = startCtx.requestSize;
+          observeSafely(() => httpRequestSize.record(size, { "http.method": startCtx.method }));
         }
       }
-
-      invokeLifecycleStart(startCtx, raw);
-
-      if (shouldTrace && activeSpan?.isRecording()) {
-        const captured = resolveCapturedAttributes(startCtx, capture as RequestCaptureOptions<unknown> | undefined);
-        const extra = resolveAttributes(startAttributesFn, startCtx, raw);
+      if (lifecycle) runLifecycleCallback(() => lifecycle.onStart?.(startCtx, raw), "lifecycle.onStart");
+      observeSafely(() => {
+        if (!shouldTrace || !activeSpan?.isRecording()) return;
+        const captured = observeSafely(() => resolveCapturedAttributes(startCtx, capture));
+        const extra = observeSafely(() => ({
+          ...(typeof startAttributesFn === "function" ? startAttributesFn(startCtx, raw) : startAttributesFn),
+        }));
         activeSpan.setAttributes({
-          "http.request_id": startCtx.requestId ?? "",
-          "vext.service": serviceName,
-          ...captured,
-          ...extra,
+          "http.request_id": startCtx.requestId ?? "", "vext.service": serviceName,
+          ...captured, ...extra,
         });
-      }
+      });
 
-      return { startTime, shouldTrace, shouldMetric, activeSpan };
+      return { startTime, shouldTrace, shouldMetric, activeSpan, countedActive };
     },
-
-    onRequestEnd(state: CoreRequestState, ctx: HttpObservationContext, statusCode: number, raw: TRaw): void {
-      const duration = Math.round(performance.now() - state.startTime);
-      const route = ctx.route ?? ctx.path;
-      const finalCtx: HttpObservationContext = {
-        ...ctx,
-        phase: "end",
-        route,
-        statusCode,
-        latencyMs: duration,
-      };
-
-      if (state.shouldTrace && state.activeSpan?.isRecording()) {
-        const captured = resolveCapturedAttributes(finalCtx, capture as RequestCaptureOptions<unknown> | undefined);
-        const late = resolveAttributes(endAttributesFn, finalCtx, raw);
-        state.activeSpan.setAttributes({
-          "http.route": route,
-          "http.status_code": statusCode,
-          ...captured,
-          ...late,
-        });
-
-        if (spanNameResolver) {
-          state.activeSpan.updateName(spanNameResolver(finalCtx, raw));
-        }
-
-        if (statusCode >= 400) {
-          state.activeSpan.setStatus({
-            code: SpanStatusCode.ERROR,
-            message: `HTTP ${statusCode}`,
-          });
-        }
-      }
-
-      if (state.shouldMetric) {
-        const labels = {
-          "http.method": finalCtx.method,
-          "http.status_code": statusCode,
-          "http.route": route,
-          ...resolveLabels(finalCtx, raw),
-        };
-        httpRequestTotal.add(1, labels);
-        httpRequestDuration.record(duration, labels);
-        httpActiveRequests.add(-1, { "http.method": finalCtx.method });
-        if (finalCtx.responseSize !== undefined) {
-          httpResponseSize.record(finalCtx.responseSize, { "http.method": finalCtx.method, "http.status_code": statusCode });
-        }
-      }
-
-      if (lifecycle?.onEnd) {
-        invokeLifecycleEnd(finalCtx, raw, {
-          traceId: getTraceId(state.activeSpan),
-          statusCode,
-          latencyMs: duration,
-        });
-      }
+    onRequestEnd(state, ctx, statusCode, raw: TRaw): void {
+      recordEnd(state, ctx, statusCode, raw);
     },
-
-    onRequestError(state: CoreRequestState, ctx: HttpObservationContext, err: unknown, raw: TRaw): void {
-      const duration = Math.round(performance.now() - state.startTime);
-      const route = ctx.route ?? ctx.path;
-      const finalCtx: HttpObservationContext = {
-        ...ctx,
-        phase: "end",
-        route,
-        statusCode: 500,
-        latencyMs: duration,
-      };
-
-      if (state.shouldTrace && state.activeSpan?.isRecording()) {
-        const captured = resolveCapturedAttributes(finalCtx, capture as RequestCaptureOptions<unknown> | undefined);
-        const late = resolveAttributes(endAttributesFn, finalCtx, raw);
-        state.activeSpan.setAttributes({
-          "http.route": route,
-          "http.status_code": 500,
-          ...captured,
-          ...late,
-        });
-        if (spanNameResolver) {
-          state.activeSpan.updateName(spanNameResolver(finalCtx, raw));
-        }
-        if (err instanceof Error) {
-          state.activeSpan.recordException(err);
-        }
-        state.activeSpan.setStatus({
-          code: SpanStatusCode.ERROR,
-          message: err instanceof Error ? err.message : String(err),
-        });
-      }
-
-      if (state.shouldMetric) {
-        const labels = {
-          "http.method": finalCtx.method,
-          "http.status_code": 500,
-          "http.route": route,
-          ...resolveLabels(finalCtx, raw),
-        };
-        httpRequestTotal.add(1, labels);
-        httpRequestDuration.record(duration, labels);
-        httpActiveRequests.add(-1, { "http.method": finalCtx.method });
-      }
-
-      if (lifecycle?.onEnd) {
-        invokeLifecycleEnd(finalCtx, raw, {
-          traceId: getTraceId(state.activeSpan),
-          statusCode: 500,
-          latencyMs: duration,
-          error: err,
-        });
-      }
+    onRequestError(state, ctx, error, raw: TRaw, statusCode = 500): void {
+      recordEnd(state, ctx, statusCode, raw, { error });
     },
   };
 }

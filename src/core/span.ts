@@ -9,7 +9,8 @@
 import { trace, SpanStatusCode } from "@opentelemetry/api";
 import { logs } from "@opentelemetry/api-logs";
 import type { Span, SpanOptions } from "@opentelemetry/api";
-import type { OtelStatus, ExportMode } from "./types.js";
+import type { OtelStatus } from "./types.js";
+import { sdkRuntime } from "./sdk-runtime.js";
 import { DEFAULT_SERVICE_NAME } from "./types.js";
 
 // ── withSpan — 直接调用（零配置） ────────────────────────────
@@ -167,17 +168,15 @@ export function getActiveSpanId(): string {
  * app.get("/_otel/status", (_req, res) => res.json(getOtelStatus()));
  */
 export function getOtelStatus(): OtelStatus {
-  return {
-    sdk: process.env.VEXT_OTEL_SDK_STARTED === "1" ? "initialized" : "noop",
-    serviceName: process.env.OTEL_SERVICE_NAME ?? process.env.VEXT_OTEL_SERVICE_NAME ?? DEFAULT_SERVICE_NAME,
-    exportMode: (process.env.VEXT_OTEL_EXPORT_MODE as ExportMode | undefined) ?? "none",
-    exportTarget:
-      process.env.VEXT_OTEL_EXPORT_DIR ??
-      process.env.OTEL_EXPORTER_OTLP_ENDPOINT ??
-      "none",
-    protocol: (process.env.VEXT_OTEL_PROTOCOL as "http" | "grpc" | undefined) ?? "http",
-    autoInstrumentation: process.env.VEXT_OTEL_AUTO_INSTRUMENTATION === "1",
-    samplingRatio: parseFloat(process.env.OTEL_TRACES_SAMPLER_ARG ?? "1.0") || 1.0,
+  const runtime = sdkRuntime();
+  return runtime.status ? { ...runtime.status } : {
+    sdk: "noop",
+    serviceName: runtime.fallbackServiceName ?? process.env.OTEL_SERVICE_NAME ?? DEFAULT_SERVICE_NAME,
+    exportMode: "none",
+    exportTarget: "none",
+    protocol: "http",
+    autoInstrumentation: false,
+    samplingRatio: 1,
   };
 }
 

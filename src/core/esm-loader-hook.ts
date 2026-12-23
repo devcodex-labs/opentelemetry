@@ -50,7 +50,7 @@ export function registerEsmInstrumentationHook(
   } catch (err) {
     console.warn(
       "[vextjs-opentelemetry/instrumentation] Failed to register ESM auto-instrumentation hook:",
-      (err as Error).message,
+      "loader registration failed",
     );
     return false;
   }

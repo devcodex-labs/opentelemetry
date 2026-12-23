@@ -237,32 +237,21 @@ export function createOtelLogBridge(
             message: string,
             attributes?: Attributes,
         ): void {
-            let logger: Pick<Logger, "emit"> | null | undefined;
             try {
-                logger = getLogger();
+                const logger = getLogger();
+                if (!logger) return;
+                const severityText = level.toUpperCase();
+                const severityNumber = LEVEL_TO_SEVERITY[level.toLowerCase()] ?? SeverityNumber.UNSPECIFIED;
+                const merged = globalAttrs || attributes ? { ...globalAttrs, ...attributes } : undefined;
+                logger.emit({
+                    severityText,
+                    severityNumber,
+                    body: message,
+                    ...(merged && Object.keys(merged).length > 0 ? { attributes: merged } : {}),
+                });
             } catch {
-                return;
+                // Log export must not affect the application logger or request.
             }
-
-            if (!logger) return;
-
-            const severityText = level.toUpperCase();
-            const severityNumber =
-                LEVEL_TO_SEVERITY[level.toLowerCase()] ?? SeverityNumber.UNSPECIFIED;
-
-            const merged: Attributes | undefined =
-                globalAttrs || attributes
-                    ? { ...globalAttrs, ...attributes }
-                    : undefined;
-
-            logger.emit({
-                severityText,
-                severityNumber,
-                body: message,
-                ...(merged && Object.keys(merged).length > 0
-                    ? { attributes: merged }
-                    : {}),
-            });
         },
     };
 }

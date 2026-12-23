@@ -1,171 +1,188 @@
 # @devcodex/opentelemetry
 
-> 多框架 OpenTelemetry 集成 — 零配置追踪、指标与日志，支持 VextJS / Egg.js / Koa / Express / Hono / Fastify
+> 多框架 OpenTelemetry 集成 — 追踪、指标与日志，支持 VextJS / Egg.js / Koa / Express / Hono / Fastify
 
 [![npm version](https://img.shields.io/npm/v/@devcodex/opentelemetry.svg)](https://www.npmjs.com/package/@devcodex/opentelemetry)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-将原本需要手写的 ~200 行 OpenTelemetry 样板代码压缩为极简配置，开箱即得 Traces（链路追踪）、Metrics（指标监控）与 Logs（日志关联）。
-
----
-
-## 目录导航
-
-- [特性](#特性)
-- [安装](#安装)
-- [先理解：4 个配置入口分别负责什么](#先理解4-个配置入口分别负责什么)
-- [我应该从哪里开始配置](#我应该从哪里开始配置)
-- [导出目标与 endpoint / protocol 规则](#导出目标与-endpoint--protocol-规则)
-  - [关闭上报速查](#关闭上报速查)
-- [`tracing` 与 `lifecycle` 到底有什么区别](#tracing-与-lifecycle-到底有什么区别)
-- [配置项完整说明](#配置项完整说明)
-  - [`package.json vext.otel`](#packagejson-vextotel)
-  - [`opentelemetryPlugin()`](#opentelemetryplugin)
-  - [`initOtel()`](#initotel)
-  - [`HttpOtelOptions.tracing`](#httpoteloptionstracing)
-  - [`HttpOtelOptions.metrics`](#httpoteloptionsmetrics)
-  - [`HttpOtelOptions.lifecycle`](#httpoteloptionslifecycle)
-  - [`HttpOtelOptions.logs`](#httpoteloptionslogs)
-- [常见采集诉求速查](#常见采集诉求速查)
-- [框架快速接入](#框架快速接入)
-  - [VextJS](#vextjs)
-  - [Egg.js](#eggjs)
-  - [Koa](#koa)
-  - [Express](#express)
-  - [Hono](#hono)
-  - [Fastify](#fastify)
-- [框架差异速查](#框架差异速查)
-- [内置指标](#内置指标)
-  - [字段命名约定](#字段命名约定)
-- [在代码中访问](#在代码中访问)
-- [许可证](#许可证)
-
----
-
 ## 特性
 
-- **追踪** — 自动标注 HTTP Span 属性（路由、状态码、请求 ID）
-- **指标** — 内置 HTTP 请求时长直方图、请求总数、活跃请求数
-- **日志关联** — 自动将 `trace_id` 注入每条请求日志
-- **gRPC h2c** — 原生 `node:http2` 实现，兼容自建 Jaeger / K8s OTel Collector
-- **优雅降级** — SDK 未初始化时以 Noop 模式运行，零 overhead
-- **轻量预加载** — VextJS 自动 preload 默认延后 SDK/exporter 到 plugin setup，支持 `enabled:false` 和标准 `OTEL_SDK_DISABLED=true` 早退
-- **多框架** — VextJS / Egg.js / Koa / Express / Hono / Fastify
+- **Traces** 包含实际覆盖的 HTTP 自动插桩、上下文传播和手动 Span。
+- **Metrics** 包含请求数、时长、活跃请求和应用自定义指标。
+- **Logs** 支持关联请求上下文的 VextJS 根日志桥接和显式 OTel 日志。
+- **适配器** 支持 VextJS、Express、Fastify、Koa、Hono 和 Egg.js。导出支持 HTTP/JSON、gRPC 与 JSONL。
 
----
+包声明支持 Node.js `^18.19.0 || >=20.6.0`。使用 VextJS 2.2.1 时，还需满足框架自己的 `^20.19.0 || >=22.12.0` 要求。仅在应用代码直接导入 OTel API 或 instrumentation 时，才需要把对应包声明为应用的直接依赖。
 
-## 安装
+## VextJS 三步接入
 
-> **Node.js 要求**：`@devcodex/opentelemetry` 当前声明 `engines.node ^18.19.0 || >=20.6.0`。
-> 若你的服务仍使用 Node `18.0–18.18` 或 `20.0–20.5`，请先升级运行时；安装阶段可能只给 warning，但这些版本不属于当前 OpenTelemetry SDK 的受支持范围。
+这个 Native 示例以 Node.js 24 和 VextJS 2.2.1 为验证目标。在现有应用中只需安装 OTel 包、注册一次插件，并填写一处应用配置。以下命令从空目录创建示例。
 
-```bash
-# 常规接入（VextJS / Koa / Express / Hono / Fastify）
-npm install @devcodex/opentelemetry
+### 1. 安装
 
-# 仅当你的应用代码会直接 import 这些 instrumentation 时，再额外声明
-# 典型场景：Egg/Koa 的 otel-init.cjs 自己 new Instrumentation()
-npm install @opentelemetry/instrumentation-http \
-            @opentelemetry/instrumentation-mongodb \
-            @opentelemetry/instrumentation-ioredis \
-            @opentelemetry/instrumentation-mysql2
+```sh
+mkdir -p otel-quickstart/src/{config,plugins,routes}
+cd otel-quickstart
+npm init -y
+npm pkg set type=module
+npm install vextjs@2.2.1 @devcodex/opentelemetry
 ```
 
-> `@devcodex/opentelemetry` 已内置 `@opentelemetry/api`、`@opentelemetry/sdk-node` 和常用 OTLP exporter。
-> 对于正常接入，**不需要**再重复安装这些包。只有当你的业务代码要直接 `import { NodeSDK } ...` / `import { SpanStatusCode } ...` 时，才建议把对应包声明为应用自己的直接依赖。
+### 2. 注册插件
 
----
+`src/plugins/otel.ts`
 
-## 先理解：4 个配置入口分别负责什么
+```ts
+import { opentelemetryPlugin } from "@devcodex/opentelemetry/vextjs";
 
-这 4 个入口**不是一回事**。大多数“配了但不生效 / 不知道该写哪”的问题，都来自把它们混着理解。
+export default opentelemetryPlugin();
+```
 
-| 配置入口                 | 负责什么                                | 生效阶段                        | 适用场景                                                                  | 不适合放什么                                    |
-| ------------------------ | --------------------------------------- | ------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------- |
-| `package.json vext.otel` | VextJS 预加载阶段的 SDK 初始配置        | **进程启动 / preload**          | VextJS 需要从一开始就确定 `service.name`、导出目标、采样、metric 上报周期 | 请求级逻辑、Span 属性、access log               |
-| `opentelemetryPlugin()`  | VextJS 插件期的运行时配置与请求观测配置 | **plugin setup + request**      | VextJS 中补充导出配置、桥接日志、配置 `tracing/metrics/lifecycle`         | 不适合承担 preload 阶段才会生效的 Resource 语义 |
-| `initOtel()`             | Egg / Koa 的 SDK 初始化 helper          | **进程启动 / `--require`**      | Egg / Koa 需要在任何模块加载前初始化 SDK                                  | 请求级属性提取、access log、副作用逻辑          |
-| `HttpOtelOptions`        | 各 HTTP 适配器的统一请求观测配置        | **request start / request end** | 配置 `tracing`、`metrics`、`lifecycle`、`logs`                            | SDK 启动参数（如采样率、metric reader 周期）    |
+### 3. 配置导出目标
 
-### 一句话记忆
+普通模式默认使用 OTLP/HTTP JSON。没有指定服务名时，此示例使用应用包名 `otel-quickstart`。
 
-- **SDK 怎么启动 / 怎么导出** → 看 `package.json vext.otel`、`opentelemetryPlugin()`、`initOtel()`
-- **每个请求怎么观测 / 打什么属性 / 做什么副作用** → 看 `HttpOtelOptions`
+`src/config/default.ts`
 
----
+```ts
+import type { VextConfig } from "vextjs";
 
-## 我应该从哪里开始配置
+export default {
+  host: "127.0.0.1",
+  port: 13000,
+  otel: { endpoint: "http://127.0.0.1:14318" },
+} satisfies Partial<VextConfig>;
+```
 
-| 你的目标                                   | 推荐入口                                                                                               | 原因                               |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ---------------------------------- |
-| 想改 `service.name`、导出地址、采样率      | `package.json vext.otel`（VextJS）/ `initOtel()`（Egg/Koa）/ preload bootstrap（Express/Hono/Fastify） | 这些都属于 SDK 初始化层            |
-| 想给请求 Span 增加属性                     | `tracing.startAttributes` / `tracing.endAttributes`                                                    | 这是观测数据本身                   |
-| 想改 Span 名称                             | `tracing.spanNameResolver`                                                                             | 这是追踪主语义                     |
-| 想打 access log、trace 关联日志            | `lifecycle.onEnd`                                                                                      | 这是请求结束副作用，不是 Span 属性 |
-| 想回写 `ctx` / `req` 字段                  | `lifecycle.onStart` / `lifecycle.onEnd`                                                                | 这是运行时副作用                   |
-| 想加指标标签                               | `metrics.labels`                                                                                       | 这是指标维度配置，但必须低基数     |
-| 想桥接 VextJS 的 `app.logger` 到 OTel Logs | `logs.bridgeAppLogger`                                                                                 | 这是日志桥接，不属于 tracing       |
+### 发送请求并检查三种信号
 
----
+添加一个示例路由。入站 SERVER Span 由自动插桩创建，示例还会创建子 Span，递增一个单位为 `1` 的 counter，并通过根 logger 写入合成标记。
 
-## 导出目标与 `endpoint` / `protocol` 规则
+`src/routes/demo.ts`
 
-`endpoint` 在不同初始化入口里的语义**不完全一样**，尤其要分清 VextJS 与 Egg/Koa。
+```ts
+import { defineRoutes } from "vextjs";
 
-| 场景                   | 配置入口                                                                         | `host:port` 含义                                                                        | 其他说明                                                                               |
-| ---------------------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| VextJS 预加载 / plugin | `package.json vext.otel.endpoint`、`opentelemetryPlugin({ endpoint, protocol })` | 由 `protocol` 决定：`protocol: "grpc"` 时走 gRPC h2c；`protocol: "http"` 时走 OTLP HTTP | 当前默认 `protocol` 为 `"http"`，因此只写 `host:port` 且不显式改协议时，会按 HTTP 处理 |
-| Egg / Koa 手动初始化   | `initOtel({ endpoint })`                                                         | 默认走 gRPC h2c                                                                         | `initOtel()` 不暴露单独 `protocol` 字段；只有写成 `http://...` 才会切到 OTLP HTTP      |
-| 统一关闭导出           | `endpoint: "none"` 或不传                                                        | 不上报                                                                                  | 适合本地开发、测试或只想保留 Noop SDK                                                  |
+export default defineRoutes((app) => {
+  app.get("/", {}, async (_req, res) => {
+    const otel = app.otel!;
+    await otel.withSpan("quickstart.child", async () => {
+      otel.meter.createCounter("quickstart.requests", { unit: "1" }).add(1);
+      app.logger.info("otel.quickstart.synthetic");
+      res.json({ traceId: otel.getTraceId() });
+    });
+  });
+});
+```
 
-### 关闭上报速查
+添加只绑定回环地址的本地接收器，它将接收的 JSON 记录写到标准输出。
 
-如果目标是**不再向 Collector 上报 traces / metrics / logs**，请关闭 exporter：
+`otel-receiver.mjs`
+
+```js
+import { createServer } from "node:http";
+
+createServer(async (req, res) => {
+  try {
+    if (req.method !== "POST" || !/^\/v1\/(traces|metrics|logs)$/.test(req.url)) {
+      res.writeHead(404).end();
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const payload = JSON.parse(Buffer.concat(chunks));
+    console.log(JSON.stringify({ path: req.url, ...payload }));
+    res.writeHead(200, { "content-type": "application/json" }).end("{}");
+  } catch {
+    res.writeHead(400).end();
+  }
+}).listen(14318, "127.0.0.1");
+```
+
+```sh
+# Terminal 1
+node otel-receiver.mjs > otel-received.jsonl
+
+# Terminal 2
+npm exec -- vext build
+./node_modules/.bin/vext start
+
+# Terminal 3
+curl -fsS http://127.0.0.1:13000/demo
+```
+
+等待一个默认指标周期（15 秒），再用 Ctrl-C 停止第二个终端的应用，让其排空请求并刷新待导出批次。在 `otel-received.jsonl` 中分别查找：
+
+- `/v1/traces` 的 `resourceSpans`。核对响应中的 trace ID、入站 SERVER Span 和 `quickstart.child` 的父子关系。
+- `/v1/metrics` 的 `resourceMetrics`。找到 `quickstart.requests` 的累计点，单次请求对应增量 1。多个累计点不应相加。
+- `/v1/logs` 的 `resourceLogs`。找到 `otel.quickstart.synthetic` 和对应的 trace ID。
+
+三类记录均应包含 `service.name=otel-quickstart`。全部检查后可停止第一个终端的接收器。使用实际 Collector 时，改为在存储端逐类查询同样的服务、时间窗和标记。状态路由只反映本进程的配置及初始化。
+
+需要本地文件时，可把 `endpoint` 改成 `file`。运行同一路由，等待一个指标周期并正常关闭后，读取 `otel-data/traces.<pid>.jsonl`、`metrics.<pid>.jsonl` 和 `logs.<pid>.jsonl`。
+
+## 环境配置与生产部署
+
+```ts
+// src/config/sit.ts
+export default {
+  otel: {
+    endpoint: "http://otel-collector:4318",
+    statusEndpoint: false,
+  },
+};
+```
+
+通过 `vext start --config sit` 或 `VEXT_CONFIG=sit` 选择 profile。命令行显式选项优先。开发或测试可在 `src/config/local.ts` 使用 `{ otel: { enabled: false } }`。Bootstrap Provider 可在框架支持的 JSON-like patch 中提供字段，函数和回调留在 TS/JS。改动目标、认证、服务资源、采样或周期后需重启。
+
+| 字段 | 配置与默认 |
+| --- | --- |
+| `enabled` | 合法显式目标可启动导出。仅有环境目标时设为 `true`。options、最终应用配置或旧 package 配置中任一 `false` 否决插件 setup。 |
+| `endpoint` / `protocol` | 支持 HTTP/JSON、gRPC、`file`、`local`、文件路径/别名和 `none`。空白和 `none` 停止回退。无目标不主动连接 localhost。普通 gRPC `host:port` 延续 h2c，可用 HTTPS 或 `insecure: false` 选择 TLS。 |
+| `serviceName` / `resourceAttributes` | options → 最终应用配置 → 旧 package 配置。服务名再回退到 `OTEL_SERVICE_NAME`、应用包名和 `vext-app`。显式 Resource 属性覆盖 detector 的同名属性。 |
+| `sampling.ratio` / `metricIntervalMs` | 支持显式 `0`–`1`。显式采样率作用于本地 root，已采样的远端父级仍可传递。缺省遵循已有 SDK 采样规则。指标周期默认 15000 ms，可由 `OTEL_METRIC_EXPORT_INTERVAL` 提供回退。 |
+| `headers` | 按整组选取，认证头与目标放在同一层。显式 `{}` 清除本包从其他来源继承的请求头。同一目标的 TLS 证书配置独立生效。 |
+| `statusEndpoint` | 默认注册 `GET /_otel/status`。生产示例关闭它。 |
+| `tracing` / `metrics` / `capture` / `lifecycle` / `logs` | 控制框架附加观测。默认不采集请求 body，根 logger 遵守动态级别。child 和 trace 级日志沿用原 logger。 |
+
+插件消费框架最终配置。同一个 Vext 配置对象里的 profile 和 provider 可能已递归合并 headers。更换环境时，请在同一个最终配置层构造完整的目标和认证组，避免沿用上一个环境的字段。环境里的认证头、证书和客户端密钥只用于能确认匹配的目标。需要环境注入 TLS 文件时，应在同一目标上提供整组参数。读取凭据的失败会停止该导出配置。
+
+普通模式允许从 `OTEL_EXPORTER_OTLP_ENDPOINT` 和 `OTEL_EXPORTER_OTLP_PROTOCOL` 回退目标与协议。只接受 `grpc`、`http`、`http/json` 和历史的 `http/protobuf` 协议别名。本包的 HTTP 出口统一使用 JSON。信号专属环境目标仅供匹配认证来源使用。需要控制采样策略时可使用 `OTEL_TRACES_SAMPLER` 和 `OTEL_TRACES_SAMPLER_ARG`。Resource 保留 `OTEL_RESOURCE_ATTRIBUTES` detector 的其余字段。
+
+`tracing.ignorePaths` 和 `metrics.enabled` 控制插件的请求观察。SDK 自动插桩单独生效。按 `http.route` 查看插件指标时，使用路由模板，进入中间件但没有模板的请求使用 `<unmatched>`。原始 Native 未匹配 404 和部分前置短路会绕过中间件。断连发生在响应头之前时，插件以 499 标记这次收口。
+
+## 高级模式与迁移
+
+需要在 VextJS 配置与已验证的依赖加载前启动 SDK 时，使用现有的早期配置。保留同样的插件注册。应用配置可仅填写请求、日志和诊断选项。
 
 ```json
 {
   "vext": {
     "otel": {
-      "endpoint": "none"
+      "preloadSdk": true,
+      "serviceName": "chat-service",
+      "endpoint": "http://otel-collector:4318",
+      "protocol": "http"
     }
   }
 }
 ```
 
-同时确认插件阶段没有再补一个导出目标：
+现有 `VEXT_OTEL_FORCE_SDK` 接受 `1`、`true`、`yes` 和 `on`。自动插桩环境筛选也可能触发早期启动。用 `OTEL_SDK_DISABLED=true` 或旧的 `VEXT_OTEL_DISABLED` 在进程启动前全局禁用。`VEXT_OTEL_PRELOAD=0` 跳过包级早期路径，普通 setup 仍可启用。启动之后才读取的禁用只能阻止应用附加观测。显式早期 gRPC 的裸 `host:port` 沿用 TLS 默认，明文接收端应显式配置 `http://` 或早期允许的 `insecure: true`。
 
-```typescript
-export default opentelemetryPlugin({
-  endpoint: "none",
-});
-```
+普通接入从 setup 开始。隔离样本观察到入站 HTTP、请求内 fetch 和 Redis。早期样本还观察到请求内 MongoDB 操作，首次 Redis 命令和 MongoDB 握手仍缺库级 Span。许多覆盖取决于加载时序和库版本。
 
-VextJS 自动 preload 场景下，默认不会抢先根据 `package.json vext.otel.endpoint` 启动完整 SDK/exporter；真正的 SDK 启动与 exporter 配置会延后到 `opentelemetryPlugin()` setup 阶段。因此：
+同一进程中，本包拥有的 SDK 使用首次成功提交的配置。后续插件的显式设置发生冲突时会记录一条脱敏诊断，跳过该应用的中间件、`app.otel` 和日志桥接。状态路由若启用，仍显示该进程当前已生效的配置。共享进程的 SDK 自动插桩仍由原所有者管理。不同应用需要不同出口时，使用独立进程。
 
-- `app.config.otel.enabled=false` 或 `opentelemetryPlugin({ enabled: false })` 会阻止插件阶段启动 SDK、挂载请求观测、注册 `/_otel/status` 和 logger bridge。
-- `package.json vext.otel.enabled=false`、`VEXT_OTEL_DISABLED=1`、`VEXT_OTEL_PRELOAD=0` 或 `OTEL_SDK_DISABLED=true` 会在 preload 阶段直接早退，不加载完整 OTel SDK。
-- 如果你确实需要进程最早期 SDK / auto-instrumentation，请显式设置 `package.json vext.otel.preloadSdk=true` 或 `VEXT_OTEL_FORCE_SDK=1`。启用后，这段初始化早于 `src/config/default.ts`，因此后者无法再回滚已经启动的 SDK/exporter；在支持 `node:module.register()` 的 Node 运行时中，preload 也会先注册 OpenTelemetry 的 ESM hook，以覆盖随后载入的 ESM 模块。
-- 非 Vext 手动 `node --import @devcodex/opentelemetry/instrumentation ...` 场景保持独立心智模型：有有效 endpoint 时会在 preload 阶段启动 SDK；`endpoint:"none"` 且无强制 SDK/auto-instrumentation 信号时保持 noop。
+迁移时将环境地址和认证绑在同一目标，删除旧的跨目标继承假设。HTTP/JSON 仍是默认，三信号都遵循选定协议。诊断接口用已生效的目标和采样值，认证与 query 不会写入状态输出。Vext 文件路由的同路径声明优先。删除最后一份路由文件的软重载若未触发 readiness，重启可恢复诊断接口。
 
-### 为什么 Egg / Koa 默认偏向 gRPC h2c
+普通 SDK、早期 SDK 和 Koa/Egg 的同步初始化均从内置进程 detector 中排除原始命令行和参数。h2c 导出以 HTTP 和 gRPC 状态判定应答。OTLP 响应体中的 `partial_success` 需要通过接收端观测，持久化结果应在存储端逐类核实。
 
-`initOtel()` 在 gRPC 模式下直接使用 `node:http2`，可以绕开 `@grpc/grpc-js` 在部分自建 Collector 场景下的 h2c 握手兼容问题。
+根 logger 过滤常见敏感字段与配置的顶层脱敏项。Vext 自动生成的错误诊断在导出时使用简短正文，原 logger 仍收到原参数。应用提供的自由文本、显式日志/Span 属性以及第三方自动插桩有各自的数据边界，应在源头避免秘密或个人信息。若 dashboard 依赖原始 path 或重复错误计数，迁移到模板标签和一次性收口后的计数。
 
-### 启动日志策略
+## `tracing` 与 `lifecycle`
 
-默认只保留：
-
-- **真正已配置导出目标时的启动摘要**
-- **首次失败告警**
-- **失败后的首次恢复提示**
-
-不会持续打印每一批成功导出日志；当处于 `deferred export`（等待插件 setup 接管）时，也不会默认打印启动摘要，避免在 VextJS 场景里把阶段性状态误读为最终状态。
-
----
-
-## `tracing` 与 `lifecycle` 到底有什么区别
-
-这是最容易被误解的地方。
+`onStart` 和 `onEnd` 可以触发异步副作用。请求流程继续执行，同步抛错和异步拒绝会记录脱敏诊断。Fastify 在响应完成时按实际状态码记录错误，即使自定义错误处理器返回了 4xx。
 
 ### 一句话区别
 
@@ -239,78 +256,9 @@ VextJS 自动 preload 场景下，默认不会抢先根据 `package.json vext.ot
 
 ## 配置项完整说明
 
-### `package.json vext.otel`
+### VextJS 配置位置
 
-适用：**VextJS preload / instrumentation 阶段**。
-
-```json
-{
-  "name": "admin",
-  "vext": {
-    "otel": {
-      "serviceName": "admin",
-      "enabled": true,
-      "preloadSdk": false,
-      "endpoint": "47.89.182.109:32767",
-      "protocol": "grpc",
-      "headers": {
-        "x-tenant": "prod"
-      },
-      "sampling": { "ratio": 1 },
-      "metricIntervalMs": 15000
-    }
-  }
-}
-```
-
-| 字段               | 作用                                | 生效阶段 | 推荐场景                               | 不推荐场景           | 常见误用                                                       |
-| ------------------ | ----------------------------------- | -------- | -------------------------------------- | -------------------- | -------------------------------------------------------------- |
-| `serviceName`      | 写入 SDK Resource 的 `service.name` | preload / setup fallback | 希望从进程启动时就确定服务名 | 请求级逻辑 | 误以为只配 plugin 里的 `serviceName` 就能回写已启动的 Resource |
-| `enabled`          | package/preload 层总开关            | preload / setup fallback | 希望禁用当前 Vext 应用的 OTel SDK 与 plugin fallback | 请求级开关 | 误以为只关 plugin 但仍想使用 package endpoint |
-| `preloadSdk`       | Vext 自动 preload 是否抢先启动完整 SDK | preload | 需要进程最早期 SDK / auto-instrumentation | 普通请求观测 | 忽略它早于 `src/config/default.ts` 加载 |
-| `endpoint`         | 导出目标；Vext 自动 preload 默认延后到 plugin setup | preload / setup fallback | 配置统一导出目标 | 请求级 hook | 误把它当成 `tracing` 里的请求属性配置 |
-| `protocol`         | VextJS 导出协议                     | preload / setup fallback | VextJS 明确需要 gRPC h2c 或 HTTP | Egg/Koa `initOtel()` | 误以为所有入口都支持单独 `protocol` 字段 |
-| `headers`          | OTLP 导出请求头                     | preload  | 需要为 Collector 注入固定头            | 请求内动态 headers   | 误以为这是要采集业务请求头                                     |
-| `sampling.ratio`   | Trace 采样率                        | preload  | 需要在启动阶段控制采样                 | 请求级 attribute     | 误把它当“某个请求要不要采”的业务判断                           |
-| `metricIntervalMs` | metric reader 导出周期              | preload  | 需要统一 metric 推送节奏               | 请求级逻辑           | 误以为越小越好，忽略上报频率成本                               |
-
-### `opentelemetryPlugin()`
-
-适用：**VextJS plugin setup + request 阶段**。
-
-```typescript
-import { opentelemetryPlugin } from "@devcodex/opentelemetry/vextjs";
-
-export default opentelemetryPlugin({
-  serviceName: "my-app",
-  endpoint: "47.89.182.109:32767",
-  protocol: "grpc",
-  insecure: true,
-  tracing: {
-    ignorePaths: ["/health", "/_otel/status"],
-  },
-  logs: {
-    bridgeAppLogger: true,
-    globalAttributes: { "app.version": "1.0.0" },
-  },
-});
-```
-
-| 字段                                         | 作用                                                    | 生效阶段 | 推荐场景                                | 不推荐场景                          | 常见误用                                            |
-| -------------------------------------------- | ------------------------------------------------------- | -------- | --------------------------------------- | ----------------------------------- | --------------------------------------------------- |
-| `enabled`                                    | 关闭 VextJS plugin setup                                | setup    | 临时禁用当前应用 OTel plugin            | 代替 SDK 级开关语义                 | 误以为它能回滚 preload 已启动的 SDK                 |
-| `serviceName`                                | 影响运行期 tracer / meter / logger 命名                 | setup    | VextJS plugin 级命名                    | 期望它回写 preload Resource         | 误解为“它和 package.json 的 `serviceName` 完全等价” |
-| `endpoint`                                   | setup 阶段追加/覆盖 exporter 目标                       | setup    | 运行期补充导出目标                      | 请求级属性                          | 误把它当成请求数据采集配置                          |
-| `protocol`                                   | setup 阶段 exporter 协议（VextJS 专属）                 | setup    | 需要显式切 gRPC/HTTP                    | Egg/Koa                             | 误以为所有框架都支持此字段                          |
-| `headers`                                    | setup 阶段 OTLP 请求头                                  | setup    | VextJS 运行时补 header                  | 请求级业务 header 采集              | 混淆“导出请求头”和“业务请求头”                      |
-| `insecure`                                   | gRPC 连接方式（h2c/TLS）                                | setup    | 区分内网 collector 与公网 TLS collector | HTTP 模式                           | 忽略它只对 `protocol: "grpc"` 有意义                |
-| `resourceAttributes`                         | 兼容占位字段；当前 plugin 阶段不会重新写入 SDK Resource | setup    | 仅用于说明兼容语义                      | 依赖它在 plugin 阶段动态改 Resource | 误以为写了就会改变已启动 SDK 的 Resource            |
-| `statusEndpoint`                             | 是否注册 `/_otel/status`，默认 `true`                   | setup    | 保留采集并关闭诊断路由                  | 自定义诊断路径                      | 误以为设为 `false` 会关闭采集                       |
-| `tracing` / `metrics` / `lifecycle` / `logs` | 请求观测配置                                            | request  | VextJS 请求期观测与日志桥接             | SDK 启动参数                        | 把它们和 preload 配置混在一起理解                   |
-
-> `app.config.otel.enabled / serviceName / endpoint / protocol / headers` 会作为 VextJS plugin setup 的运行期 fallback 读取。
-> 在默认 Vext 自动 preload 模式下，`app.config.otel.enabled=false` 能阻止实际 SDK/exporter 启动；只有显式 `preloadSdk=true` / `VEXT_OTEL_FORCE_SDK=1` 的进程最早期 SDK 场景早于 `default.ts`。
-> 如果要关闭 Collector 上报，请使用 [`endpoint: "none"`](#关闭上报速查) 或 `enabled:false`；如果要在 preload 阶段完全早退，可使用 `package.json vext.otel.enabled=false`、`VEXT_OTEL_DISABLED=1` 或 `OTEL_SDK_DISABLED=true`。
+普通接入见[环境配置与生产部署](#环境配置与生产部署)。插件 options 以显式字段优先，也支持 `tracing`、`metrics`、`capture`、`lifecycle` 和 `logs`。早期初始化使用[现有 package 配置](#高级模式与迁移)。
 
 ### `initOtel()`
 
@@ -323,7 +271,7 @@ const { HttpInstrumentation } = require("@opentelemetry/instrumentation-http");
 
 initOtel({
   serviceName: "my-service",
-  endpoint: process.env.OTEL_COLLECTOR_ENDPOINT || "47.89.182.109:32767",
+  endpoint: process.env.OTEL_COLLECTOR_ENDPOINT ?? "none",
   headers: { "x-tenant": "prod" },
   instrumentations: [new HttpInstrumentation()],
   metricIntervalMs: 15000,
@@ -334,6 +282,7 @@ initOtel({
 | ------------------ | ----------------- | -------- | ---------------------------------------- | ------------------ | --------------------------------------------- |
 | `serviceName`      | Resource 的服务名 | preload  | Egg/Koa 启动时统一服务名                 | 请求级 hook        | 误把它当中间件配置的一部分                    |
 | `endpoint`         | 导出目标          | preload  | Egg/Koa collector 导出                   | 请求采集逻辑       | 误以为 `host:port` 默认是 HTTP                |
+| `protocol` / `insecure` | 可选协议与 gRPC TLS 选择 | preload | 未指定协议时，HTTP(S) URL 使用 HTTP/JSON，裸 `host:port` 使用 gRPC h2c | 请求采集逻辑 | gRPC TLS 使用 `insecure: false`，或同时指定 `protocol: "grpc"` 和 `https://` |
 | `headers`          | OTLP 导出请求头   | preload  | 需要为 exporter 注入固定 headers         | 业务 header 采集   | 把 exporter header 和 request header 混为一谈 |
 | `instrumentations` | 额外自动埋点列表  | preload  | 需要补 HTTP / DB / Redis instrumentation | 请求生命周期副作用 | 误以为这是 `HttpOtelOptions` 的一部分         |
 | `metricIntervalMs` | metrics 导出周期  | preload  | 统一 metric 推送节奏                     | 请求逻辑           | 忽略采集频率成本                              |
@@ -574,67 +523,7 @@ Hono 适配器不会在遥测中间件里主动调用 `req.json()` / `req.parseB
 
 ### VextJS
 
-VextJS 是唯一同时具备 **preload 初始化** 与 **plugin setup** 两阶段配置入口的场景。
-
-```json
-{
-  "name": "admin",
-  "vext": {
-    "otel": {
-      "serviceName": "admin",
-      "endpoint": "47.89.182.109:32767",
-      "protocol": "grpc"
-    }
-  }
-}
-```
-
-```typescript
-// src/plugins/otel.ts
-import { opentelemetryPlugin } from "@devcodex/opentelemetry/vextjs";
-
-export default opentelemetryPlugin({
-  serviceName: "admin",
-  endpoint: "47.89.182.109:32767",
-  protocol: "grpc",
-  tracing: {
-    ignorePaths: ["/health", "/_otel/status"],
-    spanNameResolver: (ctx) => `${ctx.method} ${String(ctx.route ?? ctx.path)}`,
-    startAttributes: (_ctx, req) => ({
-      "tenant.id": (req.headers?.["x-tenant-id"] as string) ?? "",
-    }),
-    endAttributes: (_ctx, req) => ({
-      "request.has_query": Boolean((req as Record<string, unknown>).query),
-    }),
-  },
-  logs: {
-    bridgeAppLogger: true,
-    globalAttributes: { "app.version": "1.0.0" },
-  },
-  lifecycle: {
-    onEnd: (ctx, _req, info) => {
-      if (info.statusCode >= 500) {
-        console.warn(
-          `[otel] ${ctx.method} ${ctx.route ?? ctx.path} -> ${info.statusCode} trace=${info.traceId}`,
-        );
-      }
-    },
-  },
-});
-```
-
-> `opentelemetryPlugin({ serviceName })` 会影响运行期 tracer / meter / logger 命名。默认 Vext 自动 preload 会延后 SDK/exporter 到 plugin setup，因此 `package.json vext.otel` 可作为 plugin fallback；如果显式 `preloadSdk=true`，SDK Resource 会在 preload 阶段固定，建议同时在 package 配置中写 `serviceName`。
-> 本地开发或临时停报时，可设置 `app.config.otel.enabled=false`、`opentelemetryPlugin({ enabled:false })`、`package.json vext.otel.enabled=false` 或 `OTEL_SDK_DISABLED=true`；需要完全跳过 Vext package preload 时可加 `VEXT_OTEL_PRELOAD=0`。
-
-VextJS 使用 `vext start` / `vext dev` 时，instrumentation 会通过 `vext.preload` 自动注入；自定义启动脚本时需手动加 `--import`。支持 `node:module.register()` 的运行时会自动注册 OpenTelemetry ESM hook，无需额外添加实验性 loader 参数：
-
-```json
-{
-  "scripts": {
-    "start": "node --import @devcodex/opentelemetry/instrumentation dist/server.js"
-  }
-}
-```
+使用[三步接入](#vextjs-三步接入)。
 
 ### Egg.js
 
@@ -648,7 +537,7 @@ const { HttpInstrumentation } = require("@opentelemetry/instrumentation-http");
 
 initOtel({
   serviceName: "my-service",
-  endpoint: process.env.OTEL_COLLECTOR_ENDPOINT || "47.89.182.109:32767",
+  endpoint: process.env.OTEL_COLLECTOR_ENDPOINT ?? "none",
   instrumentations: [new HttpInstrumentation()],
 });
 ```
@@ -702,6 +591,8 @@ export default createEggMiddleware<AppEggContext>({
 ```
 
 更完整的 Egg 示例可参考：[`examples/egg-middleware.ts`](./examples/egg-middleware.ts)
+
+收到进程退出信号时，Egg 适配器会在应用关闭钩子中等待本包已经开始的 SDK 关闭与导出。由宿主创建的 SDK 仍由宿主管理。
 
 ### Koa
 
@@ -773,8 +664,8 @@ fastify.get("/_otel/status", () => getOtelStatus());
 
 | 特性              | VextJS                                                    | Egg.js / Koa                                      | Express / Hono / Fastify                                         |
 | ----------------- | --------------------------------------------------------- | ------------------------------------------------- | ---------------------------------------------------------------- |
-| SDK 初始化        | `--import`（自动/手动）                                   | `--require otel-init.cjs`                         | `--import` 或应用自建 bootstrap/init 文件                        |
-| exporter 配置位置 | `package.json vext.otel` / plugin options                 | `initOtel()`                                      | 应用侧自行初始化 SDK                                             |
+| SDK 初始化        | 普通 setup 或显式早期 preload                                   | `--require otel-init.cjs`                         | `--import` 或应用自建 bootstrap/init 文件                        |
+| exporter 配置位置 | 最终应用配置 / plugin options / 旧 package 回退                 | `initOtel()`                                      | 应用侧自行初始化 SDK                                             |
 | 请求观测配置      | `opentelemetryPlugin({ tracing/metrics/lifecycle/logs })` | `createEggMiddleware()` / `createKoaMiddleware()` | `createXxxMiddleware()`                                          |
 | `raw` 参数形态    | `req`                                                     | `ctx`                                             | Express `{ req, res }` / Hono `c` / Fastify `{ request, reply }` |
 | logger bridge     | `logs.bridgeAppLogger`                                    | 应用层手动                                        | 应用层手动                                                       |
@@ -782,7 +673,7 @@ fastify.get("/_otel/status", () => getOtelStatus());
 ### `/_otel/status` 说明
 
 - VextJS 适配器默认注册 `GET /_otel/status`，直接返回 `app.otel.getStatus()`。此接口会返回导出目标等部署信息，建议限制外部访问。
-- 路由热重载通过 VextJS 的 `routes:ready` 钩子重新注册该端点。旧版 VextJS 或没有路由文件时可能不触发此钩子，此时需要重启 dev 进程恢复状态端点。
+- 路由热重载通过 VextJS 的 `routes:ready` 钩子重新注册该端点。旧版 VextJS 或没有路由文件时可能不触发此钩子，此时若热重载未触发 readiness，可重启 dev 进程恢复状态端点。
 - `statusEndpoint: false` 仅关闭诊断路由，包含路由重载时的注册，不影响遥测采集。路径固定。
 - 其他框架如需状态接口，请在应用里手动路由到 `getOtelStatus()`。
 
@@ -790,7 +681,7 @@ fastify.get("/_otel/status", () => getOtelStatus());
 
 - 根 logger 的桥接保留级别、显式正文和普通顶层标量属性。直接传入的 Error 仅导出标准异常类别，省略原始 message 与 stack。未提供正文时使用 `Application error`。
 - 桥接省略常见的认证、令牌、口令、Cookie、API key 与异常堆栈字段，字段名按大小写及分隔符变体匹配。VextJS `logger.redactKeys` 和 `logger.redactPaths` 中匹配的顶层字段也会省略。自由文本和其他自定义属性需在调用日志前自行脱敏。第三方 logger 或输出端的脱敏不会自动应用到桥接。
-- 这些规则仅作用于根 logger 的 OTel 桥接。原 logger 仍收到原始参数，child logger 继续走原 logger，显式 `app.otel.logger` 与 SDK 自动插桩维持各自的行为。
+- 这些规则仅作用于根 logger 的 OTel 桥接。原 logger 仍收到原始参数，child logger 继续走原 logger，显式 `app.otel.logger` 与 SDK 自动插桩各自负责输入边界。插件设置的 `logs.globalAttributes` 也会过滤敏感键。
 
 ---
 
@@ -808,7 +699,7 @@ fastify.get("/_otel/status", () => getOtelStatus());
 
 > 额外自定义标签请通过 `metrics.labels` 提供，并保持**低基数**。
 
-在 VextJS 中，这些自定义指标由路由中间件记录。路由处理器返回或抛出的 404 会计入；未匹配到路由的 404 由 HTTP 自动插桩记录在 `http.server.request.duration` 中。
+在 VextJS 中，这些自定义指标由路由中间件记录。路由处理器返回或抛出的 404 会计入。未匹配到路由的请求可能只出现在 SDK 自动插桩的 HTTP 指标和 Span 中，取决于 Adapter 与实际插桩。
 旧版 VextJS dev 若跨 CJS/ESM 加载路由并将框架异常响应为 500，插件保留旧版异常指标的 500 分类。
 
 ---
@@ -882,7 +773,7 @@ console.log(getOtelStatus());
 //   sdk: "initialized",
 //   serviceName: "my-service",
 //   exportMode: "otlp-grpc",
-//   exportTarget: "47.89.182.109:32767",
+//   exportTarget: "otel-collector.example:4317",
 //   protocol: "grpc",
 //   autoInstrumentation: true,
 //   samplingRatio: 1
@@ -892,6 +783,10 @@ console.log(getOtelStatus());
 ---
 
 ---
+
+## 验证
+
+本地修改可运行 `npm run verify`，依次执行 TypeScript 检查、测试和构建。打包消费者用 `npm pack` 生成的安装工件复核公开入口。
 
 ## 许可证
 

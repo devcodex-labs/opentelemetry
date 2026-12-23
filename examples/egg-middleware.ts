@@ -1,10 +1,10 @@
 // examples/egg-middleware.ts
 //
-// Egg.js 接入 vextjs-opentelemetry 完整示例
+// Egg.js 接入 @devcodex/opentelemetry 完整示例
 //
 // ─────────────────────────────────────────────────────────────
 // 原理说明：
-//   Egg.js 运行时仍基于 Koa，但库侧已经提供 `vextjs-opentelemetry/egg`
+//   Egg.js 运行时仍基于 Koa，库提供 `@devcodex/opentelemetry/egg`
 //   专属适配器与默认 raw ctx 类型，无需消费方再手写 any 标注。
 // ─────────────────────────────────────────────────────────────
 //
@@ -20,7 +20,7 @@
 // ─────────────────────────────────────────────────────────────
 
 // 注意：本示例使用相对跨包路径，发布后改为：
-// import { createEggMiddleware } from "vextjs-opentelemetry/egg";
+// import { createEggMiddleware } from "@devcodex/opentelemetry/egg";
 import {
   createEggMiddleware,
   type EggContextLike,
@@ -48,7 +48,7 @@ type AppEggContext = EggContextLike & {
 export default createEggMiddleware<AppEggContext>({
   serviceName: "my-egg-app",
   tracing: {
-    // 忽略健康检查路径，不产生追踪数据
+    // 跳过适配器的请求观测。SDK 自动插桩独立运行。
     ignorePaths: ["/health", "/ping", "/favicon.ico"],
 
     // 自定义 Span 名称（路由匹配完成后可获取 ctx.route）
@@ -82,7 +82,7 @@ export default createEggMiddleware<AppEggContext>({
     },
     onEnd: (ctx, rawCtx: AppEggContext, info) => {
       rawCtx.logger?.info?.(
-        `${ctx.method} ${rawCtx.status} ${ctx.route ?? ctx.path} ${info.latencyMs}ms`,
+        `${ctx.method} ${info.statusCode} ${ctx.route ?? ctx.path} ${info.latencyMs}ms`,
       );
     },
   },
@@ -102,10 +102,10 @@ export default createEggMiddleware<AppEggContext>({
 // ── 步骤 3：SDK 初始化（app/otel-init.cjs）
 
 // "use strict";
-// const { initOtel } = require("vextjs-opentelemetry/koa");
+// const { initOtel } = require("@devcodex/opentelemetry/koa");
 // initOtel({
 //   serviceName: process.env.OTEL_SERVICE_NAME || "my-egg-app",
-//   endpoint: process.env.OTEL_COLLECTOR_ENDPOINT || "47.89.182.109:32767",
+//   endpoint: process.env.OTEL_COLLECTOR_ENDPOINT ?? "none",
 //   instrumentations: [
 //     // new HttpInstrumentation(),
 //   ],

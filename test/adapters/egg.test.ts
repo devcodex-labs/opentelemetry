@@ -21,6 +21,7 @@ import {
   type EggContextLike,
   type EggMiddlewareFactory,
 } from "../../src/adapters/egg.js";
+import { sdkRuntime } from "../../src/core/sdk-runtime.js";
 
 interface EggTestTracer {
   traceId?: string;
@@ -48,6 +49,40 @@ describe("createEggMiddleware", () => {
     mockKoaMiddleware.mockImplementation(async (_ctx, next) => {
       await next();
     });
+  });
+
+  it("应用只注册一个关闭钩子并等待已有的 SDK 关闭任务", async () => {
+    const beforeClose = vi.fn<(close: () => Promise<void>) => void>();
+    const app = { beforeClose };
+    createEggMiddleware()({}, app);
+    createEggMiddleware()({}, app);
+    expect(beforeClose).toHaveBeenCalledTimes(1);
+
+    const close = beforeClose.mock.calls[0]![0];
+    const runtime = sdkRuntime();
+    const previousPromise = runtime.shutdownPromise;
+    const previousShutdown = runtime.shutdown;
+    const shutdown = vi.fn(async () => undefined);
+    runtime.shutdown = shutdown;
+    delete runtime.shutdownPromise;
+    try {
+      await close();
+      expect(shutdown).not.toHaveBeenCalled();
+
+      const completion = vi.fn();
+      const closingApp = close().then(completion);
+      let finishShutdown!: () => void;
+      runtime.shutdownPromise = new Promise<void>((resolve) => { finishShutdown = resolve; });
+      await Promise.resolve();
+      expect(completion).not.toHaveBeenCalled();
+      finishShutdown();
+      await closingApp;
+      expect(completion).toHaveBeenCalledTimes(1);
+      expect(shutdown).not.toHaveBeenCalled();
+    } finally {
+      runtime.shutdownPromise = previousPromise;
+      runtime.shutdown = previousShutdown;
+    }
   });
 
   it("在 finally 中补齐 trace/span/endpoint/latency 字段并委托给 Koa 中间件", async () => {
